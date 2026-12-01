@@ -26,6 +26,7 @@ archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
+  "component:ArmCpu",
   "build-tb710fu-armcpu.py",
   "build-libpthread-kernel.py",
   "build-tb710fu-cdc-log.py",
