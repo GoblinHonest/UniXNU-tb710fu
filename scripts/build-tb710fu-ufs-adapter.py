@@ -18,35 +18,13 @@ PIN = '99d8bcd3e43dd24fc3c8437c67b5d4cc71ab94d0'
 PATCHES = (
     ROOT / 'patches/ufs/0001-sm8650-compatible.patch',
     ROOT / 'patches/ufs/0002-transactional-handoff.patch',
-    # Unconditional host bring-up and root-layout stage trace. Ordered after the
-    # transactional handoff so it annotates the final code the device runs.
-    ROOT / 'patches/ufs/0004-bringup-stage-trace.patch',
-    ROOT / 'patches/ufs/0005-synchronous-bringup-checkpoints.patch',
-    # hostBringUp drives the UFS command path with IODelay while interrupts are
-    # masked, so its two IOSleeps can never be woken. The 03:52 device run
-    # stopped inside IOSleep(50) after 'wake-settle-begin'. Behaviour fix, so it
-    # is a separate patch from the trace-only 0004.
-    ROOT / 'patches/ufs/0006-quiescent-sleep-replacement.patch',
-    # 0006 still stopped at the same checkpoint: in a thread IODelay is a timer
-    # wait, not a busy wait. 0007 replaces the settle and the command poll delay
-    # with a bounded spin on mach_absolute_time. Behaviour fix, separate again.
+    # Quiescent spin on mach_absolute_time (masked-interrupt bring-up cannot use timer-backed delays).
     ROOT / 'patches/ufs/0007-quiescent-counter-spin.patch',
-    # 0008 makes the root-image GPT partition name a runtime value read from the
-    # tb710fu-root-partition boot argument (default "userdata"), following the
-    # official vermeer dual-system fork. This lets TB710FU keep Android's userdata
-    # and place the macOS root image in a separate "unixnu" partition.
+    # Runtime GPT root partition selection via tb710fu-root-partition boot argument.
     ROOT / 'patches/ufs/0008-runtime-root-partition.patch',
-    # 0009 keeps every command-path probe but gates the per-command and per-spin
-    # output behind the tb710fu-cmd-trace boot argument. A retried bring-up used
-    # to scroll hundreds of screens of "cmd-*" lines and bury the stage that
-    # actually stopped. The ufs* stage tags and the CKPT-TEXT footer stay
-    # unconditional, so the stop point remains visible with the probes quiet.
-    ROOT / 'patches/ufs/0009-quiet-command-probes.patch',
+    # Event-driven root media publication via IOService::waitForMatchingService.
     ROOT / 'patches/ufs/0010-event-driven-root-publication.patch',
-    # 0011 adds a bounded settle delay and stage lines across the currently dark
-    # span between "root layout-done" and "ufs-start-done". The default is now
-    # 1000 ms and always runs; native-ufs-root-delay overrides it. No publication
-    # order change.
+    # Bounded root settle delay (default 1000 ms, overridable via native-ufs-root-delay).
     ROOT / 'patches/ufs/0011-root-settle-and-stage.patch',
 )
 

@@ -19,26 +19,17 @@ patch_series = [
   "arch:patches/xnu/series",
   "device:patches/pre-os/series",
   "os:patches/xnu/series",
-  "device:patches/xnu/series",
+  "device:patches/xnu/core/series",
 ]
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
   "component:ArmCpu",
-  "build-tb710fu-libpthread-kernel.py",
   "build-tb710fu-cdc-log.py",
-  "build-tb710fu-live-log.py",
   "build-tb710fu-macos27-services.py",
   "build-tb710fu-gop-display.py",
-  "build-tb710fu-power.py",
-  "build-tb710fu-adsp.py",
-  "build-tb710fu-gpu.py",
-  "build-tb710fu-wifi.py",
-  "build-tb710fu-audio.py",
   "build-tb710fu-input.py",
-  "build-tb710fu-bt.py",
-  "build-tb710fu-platform.py",
   "build-tb710fu-source-storage-archive.py",
 ]
 

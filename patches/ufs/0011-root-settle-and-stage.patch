@@ -1,69 +1,21 @@
-From: TB710FU clean board
-Subject: [PATCH] Let the UFS root path settle and log every prepare stage
+Subject: [PATCH] Let UFS root path settle before IOService::start
 
-The intermittent stop is after "root layout-done" and before
-"SourceStorage: ufs-start-done". That span contains IOService::start(provider),
-the three NativeUfsBlock allocations/attachments and the signed-UUID reads.
-None of those reported a stage, so a failed boot could not distinguish a
-settling device from a blocked attach or identity read.
-
-Add a bounded native-ufs-root-delay (milliseconds) before IOService::start and
-unconditional stage lines for service start, each attach and each identity
-read. The delay defaults to 1000 ms and the boot argument overrides it; the delay
-always runs, including when no boot argument is supplied. No policy or publication
-order changes.
-
-Verification: apply after 0010, compile the adapter and boot without any extra
-argument; "root settle delay 1000 ms (default)" and "root ioservice-start-begin"
-must appear before ufs-start-done.
----
+Origin-Commit: b922068 (rewritten clean without ufsCheckpoint or noisy stage traces)
+Upstream-Ref: UniXNU/ShengUfs@99d8bcd3e43dd24fc3c8437c67b5d4cc71ab94d0
 
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 3cf3395..796275d 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
-@@ -2551,6 +2551,14 @@
+@@ -2405,6 +2405,11 @@ bool NativeUfs::startRoot (IOService *provider)
+     IOFree (layout, sizeof (RootLayout));
      return false;
    }
-   ufsCheckpoint ("ufssuper");
 +  unsigned rootDelayMs = 1000;
-+  boolean_t rootDelayOverride = PE_parse_boot_argn ("native-ufs-root-delay", &rootDelayMs, sizeof (rootDelayMs));
++  PE_parse_boot_argn ("native-ufs-root-delay", &rootDelayMs, sizeof (rootDelayMs));
 +  if (rootDelayMs) {
-+    printf ("NativeUfs: root settle delay %u ms%s\n", rootDelayMs,
-+            rootDelayOverride ? " (boot-arg)" : " (default)");
 +    IOSleep (rootDelayMs);
 +  }
-+  printf ("NativeUfs: root ioservice-start-begin\n");
    if (!IOService::start (provider)) {
      rootDiagnosticFailure ("root IOService start failed");
      IOFree (layout, sizeof (RootLayout));
-@@ -2575,7 +2583,9 @@
-       if (!device || !device->init (static_cast<OSDictionary *> (nullptr)) ||
-           !device->configure (layout->window[index].name, absolute, layout->window[index].size)) return false;
-       gRootDiagnostic.stage = "root window attachment";
-+      printf ("NativeUfs: root window %u attach-begin\n", index);
-       if (!device->attach (owner)) return false;
-+      printf ("NativeUfs: root window %u attach-done\n", index);
-       gPendingAttached[index] = true;
-       ++gPending;
-       gRootDiagnostic.prepared = gPending;
-@@ -2587,7 +2597,9 @@
- #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
-       for (unsigned i = 0; i < gPending; ++i) {
-         gRootDiagnostic.publicationWindow = i;
-+        printf ("NativeUfs: root window %u identity-begin\n", i);
-         if (!gPendingDevice[i]->signedVolumeUuid (gPendingUuid[i])) return false;
-+        printf ("NativeUfs: root window %u identity-done\n", i);
-         for (unsigned j = 0; j < i; ++j) if (!strcmp (gPendingUuid[i], gPendingUuid[j])) return false;
-       }
-       return true;
-@@ -2611,7 +2623,10 @@
-     void discard (unsigned index) { discardPendingWindow (index); }
-   } operations = { this, layout };
-   ufsCheckpoint ("ufspub");
-+  printf ("NativeUfs: root prepare-begin windows=%u\n", layout->windows);
-   UfsRootPublicationResult result = ufsPrepareRootWindows (operations, layout->windows);
-+  printf ("NativeUfs: root prepare-done phase=%u window=%u\n",
-+          static_cast<unsigned> (result.phase), result.index);
-   IOFree (layout, sizeof (RootLayout));
-   if (result.phase != UfsRootPhase::Complete) {
-     gPending = 0;

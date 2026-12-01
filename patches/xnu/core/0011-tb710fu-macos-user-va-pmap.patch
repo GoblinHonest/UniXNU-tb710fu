@@ -1,13 +1,15 @@
-Enable 47-bit TTBR0 (T0SZ=17, 4-level L0->L1->L2->L3) with 38-bit TTBR1 (T1SZ=26) on 4K arm64e macOS.
+Subject: [PATCH] tb710fu: enable 47-bit TTBR0 (T0SZ=17) with 38-bit TTBR1 on 4K arm64e macOS
 
-Hardware evidence:
-- pl21 (T0SZ=26): panic pmap_enter_options_internal: attempt to map illegal VA 0x73e200040000
-- pl32 (T0SZ=25): TB710FU PID1 FAULT: pc=0x18f4f53ec lr=0x17344c818f4f5608 far=0x4d81fc9e4bd8
+Origin-Commit: 1dd55d0 (rewritten clean)
+Upstream-Ref: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a (extends macos-user-address-space.patch for 4K)
+Reason: Provide 4-level L0->L1->L2->L3 user VA (T0SZ=17) while keeping 38-bit kernel L1
+geometry (T1SZ=26) on native 4K arm64e macOS, rebased cleanly without 0007 switch-marker context.
+
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index 4f525d7..827cdc9 100644
+index c78c94f..8e52eb6 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -115,6 +115,10 @@
+@@ -127,6 +127,10 @@ sart_bootstrap(void)
  
  #define PMAP_L1_MAX_ENTRY (ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT)
  #define PMAP_ROOT_ALLOC_SIZE ((PMAP_L1_MAX_ENTRY + 1) * sizeof(tt_entry_t))
@@ -18,7 +20,7 @@ index 4f525d7..827cdc9 100644
  
  #ifndef __ARM64_PMAP_SUBPAGE_L1__
  _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
-@@ -296,6 +300,27 @@ const struct page_table_attr pmap_pt_attr_4k = {
+@@ -308,6 +312,27 @@ const struct page_table_attr pmap_pt_attr_4k = {
  	.pta_va_valid_mask = ARM_PTE_T0_REGION_MASK(TCR_EL1_4KB),
  };
  
@@ -65,12 +67,12 @@ index fc64830..7f25b62 100644
  
  /* The page table attributes are fixed (to allow for const propagation) */
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index 55a870a..0bfda09 100644
+index 981f26f..9e4e926 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -115,6 +115,10 @@ set_mmu_ttb_alternate_probed(uint64_t ttbr1)
- }
- 
+@@ -84,6 +84,10 @@ extern vm_offset_t physmap_vtop;
+  * the bootstrap page tables.
+  */
  SECURITY_READ_ONLY_LATE(uint8_t) bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE] __attribute__((aligned(ARM_PGBYTES)));
 +#if TB710FU_ARM64E_4K_USER_VA
 +/* L0 root table for 47-bit 4 KiB TTBR0 bootstrap identity mapping (L0[0] -> V=P L1). */
@@ -117,10 +119,10 @@ index 51fdc9d..6d340b7 100644
  #else /* __ARM64_PMAP_KERN_SUBPAGE_L1__ */
  #define T1SZ_BOOT 25ULL
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
-index fbb176a..ecf4e19 100644
+index d71840f..4dce8a4 100644
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -630,6 +630,19 @@ Lbootstrap_tables_exhausted:
+@@ -632,6 +632,19 @@ Lbootstrap_tables_exhausted:
  	// the early debugger rather than corrupting memory or forging a map.
  	b Lbootstrap_tables_exhausted
  Lbootstrap_tables_ready:
@@ -140,7 +142,7 @@ index fbb176a..ecf4e19 100644
  	/* Ensure TTEs are visible */
  	dsb		ish
  
-@@ -674,7 +687,13 @@ common_start:
+@@ -676,7 +689,13 @@ common_start:
  	 * arm_vm_init.c.
  	 */
  #endif

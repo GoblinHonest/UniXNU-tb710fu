@@ -1,34 +1,33 @@
+Subject: [PATCH] Select GPT root partition via tb710fu-root-partition boot-arg
+
+Origin-Commit: af038ef (rebased clean without 0005 ufsCheckpoint context)
+Upstream-Ref: UniXNU/ShengUfs@99d8bcd3e43dd24fc3c8437c67b5d4cc71ab94d0
+
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index 327f2e6..0e62fe4 100644
+index b92b485..09153b4 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
-@@ -1409,6 +1409,11 @@ static uint32_t be32w (const uint8_t *at)
+@@ -1312,6 +1312,8 @@ static uint32_t be32w (const uint8_t *at)
  #include "RootWindowRead.h"
  #include "RootPublication.h"
  
-+// RootLayout.h declares this (inside this anonymous namespace); define it here so the
-+// declaration and definition share the same namespace. Default "userdata" keeps upstream
-+// behaviour; NativeUfs::start() sets it from the tb710fu-root-partition boot argument.
 +const char *gRootPartitionName = "userdata";
 +
  }
  
  // ---- Persistent Data store window (sheng-data-persist) ----------------------------------------------------------
-@@ -2327,6 +2332,14 @@ bool NativeUfs::start (IOService *provider)
+@@ -2228,6 +2230,11 @@ bool NativeUfs::start (IOService *provider)
    unsigned probe = 0, rootMode = 0;
    PE_parse_boot_argn ("native-ufs-probe", &probe, sizeof (probe));
    PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
-+  // Select the GPT partition carrying the root image. Constrain to a safe 1..31 byte name so an
-+  // absent, empty or oversized argument keeps the "userdata" default; RootLayout.h reads this
-+  // before its first GPT scan. Static storage keeps the pointer valid beyond this call frame.
 +  static char rootPartition[32];
 +  if (PE_parse_boot_arg_str ("tb710fu-root-partition", rootPartition, sizeof (rootPartition)) &&
 +      rootPartition[0] != '\0') {
 +    gRootPartitionName = rootPartition;
 +  }
-   printf ("NativeUfs: start-args probe=%u root=%u\n", probe, rootMode);
-   ufsCheckpoint ("ufsgate");
    native_ufs_probe_requested = probe != 0;
+   // Default: match for observability only, never touch the controller. Hardware work runs once,
+   // from the root-device personality; the ufshc nub match stays observation-only.
 diff --git a/RootLayout.h b/RootLayout.h
 index 82851d6..a28d9c7 100644
 --- a/RootLayout.h
