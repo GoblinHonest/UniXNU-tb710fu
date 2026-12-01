@@ -232,18 +232,24 @@ def main():
     if native:
         from verify_cdc_integration import verify as verify_cdc
         integrated_cdc = verify_cdc(ctx.tree, ctx.need_config(), ctx.tree / ctx.board['kernel']['prelink']['kernel'])
-        from verify_live_log_integration import verify as verify_live
-        integrated_live = verify_live(ctx.tree, ctx.need_config(), ctx.tree / ctx.board['kernel']['prelink']['kernel'])
+        if (ROOT / 'tools/verify_live_log_integration.py').is_file():
+            from verify_live_log_integration import verify as verify_live
+            integrated_live = verify_live(ctx.tree, ctx.need_config(), ctx.tree / ctx.board['kernel']['prelink']['kernel'])
+        else:
+            integrated_live = None
         if ctx.need_config().get('XNU_SOURCE_STORAGE'):
             from verify_storage_integration import verify as verify_storage
             integrated = verify_storage(ctx.tree, ctx.need_config(), ctx.tree / ctx.board['kernel']['prelink']['kernel'])
+        else:
+            integrated = None
     else:
         # A prelink checkout has the link products but not the native compile
         # records those verifiers consume. The native run already verified the
         # exact archives and their force-loads; preserve that evidence and mark
         # the prelink pass as a reuse rather than re-running an impossible check.
         integrated_cdc = json.loads((output / 'usb-cdc-integration.json').read_text())
-        integrated_live = json.loads((output / 'live-log-integration.json').read_text())
+        live_report = output / 'live-log-integration.json'
+        integrated_live = json.loads(live_report.read_text()) if live_report.is_file() else None
         integrated = (json.loads((output / 'source-storage-integration.json').read_text())
                       if ctx.need_config().get('XNU_SOURCE_STORAGE') else None)
         record['archive_verification'] = 'reused-native-run'
@@ -251,10 +257,13 @@ def main():
     record['usb_cdc_transport_linked'] = bool(integrated_cdc.get('linked_into_kernel'))
     record['usb_cdc_integration_report_sha256'] = hashlib.sha256(
         (output / 'usb-cdc-integration.json').read_bytes()).hexdigest()
-    (output / 'live-log-integration.json').write_text(json.dumps(integrated_live, indent=2) + '\n')
-    record['live_log_linked'] = bool(integrated_live.get('linked_into_kernel'))
-    record['live_log_integration_report_sha256'] = hashlib.sha256(
-        (output / 'live-log-integration.json').read_bytes()).hexdigest()
+    if integrated_live is not None:
+        (output / 'live-log-integration.json').write_text(json.dumps(integrated_live, indent=2) + '\n')
+        record['live_log_linked'] = bool(integrated_live.get('linked_into_kernel'))
+        record['live_log_integration_report_sha256'] = hashlib.sha256(
+            (output / 'live-log-integration.json').read_bytes()).hexdigest()
+    else:
+        record['live_log_linked'] = False
     if integrated is not None:
         (output / 'source-storage-integration.json').write_text(json.dumps(integrated, indent=2) + '\n')
         record['source_storage_linked'] = bool(integrated.get('linked_into_kernel'))
