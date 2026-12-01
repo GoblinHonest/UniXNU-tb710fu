@@ -61,7 +61,7 @@ static OSData *tb710fu_display_edid(void)
     e[20] = 0xA5;                          /* digital, 8 bpc, DisplayPort */
     e[21] = 30; e[22] = 19;                /* 30 x 19 cm */
     e[23] = 120;                           /* gamma 2.2 */
-    e[24] = 0x0A;                          /* sRGB default, RGB, preferred timing */
+    e[24] = 0x06;                          /* RGB 4:4:4, standard sRGB default (0x04), preferred timing (0x02) */
     e[25] = 0xEE; e[26] = 0x91; e[27] = 0xA3; e[28] = 0x54; e[29] = 0x4C;
     e[30] = 0x99; e[31] = 0x26; e[32] = 0x0F; e[33] = 0x50; e[34] = 0x54;
     /* no established or standard timings */

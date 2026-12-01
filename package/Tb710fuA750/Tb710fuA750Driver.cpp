@@ -351,6 +351,12 @@ uint32_t gDcvsState = 0, gDcvsPeakMHz = 0, gDcvsBusy = 0;
 int gDcvsTempDeciC = 0;
 uint32_t gDcvsBcl = 0;
 
+struct GpuLlccSliceState {
+    uint32_t stage = 0;
+    uint32_t version = 0, banks = 0, config = 0, ways = 0, before = 0, after = 0, route[2] = {};
+};
+GpuLlccSliceState gLlccGfx{}, gLlccHtw{};
+
 volatile uint32_t gGpuIrqReady = 0;
 volatile uint32_t gGpuIdleEvent = 0;
 volatile uint32_t gGpuIdleWaiters = 0;
@@ -964,6 +970,7 @@ int stageGmuFirmwareAndHfi()
     uint32_t stockDvfs = 0;
     if (!PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs)) || stockDvfs != 1u) {
         hfiCfg.gpu_count = 5u; // Off + 4 conservative startup levels (231..422 MHz)
+        memset(&hfiCfg.gpu[5], 0, sizeof(hfiCfg.gpu) - 5u * sizeof(hfiCfg.gpu[0]));
     }
     uint32_t payload[160] = {};
     size_t n = 0;
@@ -1095,6 +1102,164 @@ IOReturn stageGpuDma()
     return kr;
 }
 
+// ---- SM8650Q-AB LLCC GPU system cache (SCID 9 Graphics 3096 KiB + SCID 11 HTW 512 KiB) ----
+// Provenance: TB710FU live-fdt.dtb /soc/cache-controller@25000000 (qcom,pineapple-llcc, llcc-v50,
+// llcc_base=0x25000000, llcc_broadcast_base=0x25800000) & caihong PadA750Cp.inc:109-252.
+void activateLlccSlice(GpuLlccSliceState &s, unsigned slice, bool tableWalk)
+{
+    constexpr uint64_t kLlccBase = 0x25000000ull;
+    constexpr uint64_t kLlccBroadcast = 0x25800000ull;
+    const unsigned capacityKiB = tableWalk ? 512u : 3096u;
+    const uint32_t attr = ((capacityKiB * 1024u / 4u / 64u) << 16) | (1u << 4) | (tableWalk ? (1u << 3) : 0u);
+    s.stage = 1u;
+
+    IOMemoryMap *common = mapMmio(kLlccBase + 0x34000ull, 0x1000u);
+    if (!common) return;
+    s.version = mmioRead32(common->getVirtualAddress(), 0u);
+    s.banks = mmioRead32(common->getVirtualAddress(), 0xcu) >> 28;
+    common->release();
+    if ((s.version >> 24) != 5u || s.banks != 4u) return;
+
+    IOMemoryMap *states[4] = {};
+    IOMemoryMap *configs[4] = {};
+    auto releaseBanks = [&]() {
+        for (unsigned i = 0; i < 4u; ++i) {
+            OSSafeReleaseNULL(states[i]);
+            OSSafeReleaseNULL(configs[i]);
+        }
+    };
+
+    const uint32_t bit = 1u << slice;
+    constexpr unsigned kRegs[] = {0xf00u, 0xf0cu, 0xf10u, 0xf14u, 0xf18u, 0xf1cu,
+                                  0xf20u, 0xf24u, 0xf28u, 0xf30u, 0xf2cu};
+    constexpr unsigned kRegCount = sizeof(kRegs) / sizeof(kRegs[0]);
+    uint32_t original[kRegCount] = {};
+    uint32_t wanted[kRegCount] = {};
+    bool active = true;
+    unsigned emptyBanks = 0u;
+
+    for (unsigned i = 0; i < 4u; ++i) {
+        configs[i] = mapMmio(kLlccBase + uint64_t(i) * 0x200000ull + 0x21000ull, 0x1000u);
+        states[i] = mapMmio(kLlccBase + uint64_t(i) * 0x200000ull + uint64_t(slice) * 4096ull, 0x1000u);
+        if (!configs[i] || !states[i]) { releaseBanks(); return; }
+        const uintptr_t cfg = configs[i]->getVirtualAddress();
+        s.config = mmioRead32(cfg, 4u + slice * 8u);
+        s.ways = mmioRead32(cfg, 0x100u + slice * 4u);
+        s.before = mmioRead32(states[i]->getVirtualAddress(), 4u);
+        const uint32_t slot0 = mmioRead32(cfg, slice * 8u);
+        if (slot0 != 0u || ((s.before & 3u) != 1u && (s.before & 3u) != 2u)) { releaseBanks(); return; }
+        const bool empty = (s.config == 0u && s.ways == 0u && (s.before & 3u) == 2u);
+        if (empty) ++emptyBanks;
+        else if (s.config != attr || s.ways != 0xffffffu) { releaseBanks(); return; }
+        for (unsigned j = 0; j < kRegCount; ++j) {
+            const uint32_t obs = mmioRead32(cfg, kRegs[j]);
+            if ((obs == UINT32_MAX && kRegs[j] != 0xf30u) || (i > 0u && original[j] != obs)) {
+                releaseBanks();
+                return;
+            }
+            original[j] = obs;
+            wanted[j] = (!tableWalk && kRegs[j] == 0xf2cu) ? (obs | bit) : (obs & ~bit);
+            if (!empty && obs != wanted[j]) { releaseBanks(); return; }
+        }
+        active &= ((s.before & 3u) == 1u);
+    }
+
+    if (emptyBanks != 0u) {
+        if (emptyBanks != 4u) { releaseBanks(); return; }
+        IOMemoryMap *bcast = mapMmio(kLlccBroadcast + 0x21000ull, 0x1000u, true);
+        if (!bcast) { releaseBanks(); return; }
+        const uintptr_t cfg = bcast->getVirtualAddress();
+        for (unsigned j = 0; j < kRegCount; ++j) {
+            if (mmioRead32(cfg, kRegs[j]) != original[j]) { bcast->release(); releaseBanks(); return; }
+        }
+        mmioWrite32(cfg, 4u + slice * 8u, attr);
+        mmioWrite32(cfg, 0x100u + slice * 4u, 0xffffffu);
+        for (unsigned j = 0; j < kRegCount; ++j) {
+            if (original[j] != wanted[j]) mmioWrite32(cfg, kRegs[j], wanted[j]);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        bool verified = true;
+        for (unsigned i = 0; i < 4u && verified; ++i) {
+            const uintptr_t at = configs[i]->getVirtualAddress();
+            s.config = mmioRead32(at, 4u + slice * 8u);
+            s.ways = mmioRead32(at, 0x100u + slice * 4u);
+            if (s.config != attr || s.ways != 0xffffffu) verified = false;
+            for (unsigned j = 0; j < kRegCount && verified; ++j) {
+                if (mmioRead32(at, kRegs[j]) != wanted[j]) verified = false;
+            }
+        }
+        if (!verified) {
+            for (unsigned j = 0; j < kRegCount; ++j) {
+                if (original[j] != wanted[j]) mmioWrite32(cfg, kRegs[j], original[j]);
+            }
+            mmioWrite32(cfg, 0x100u + slice * 4u, 0u);
+            mmioWrite32(cfg, 4u + slice * 8u, 0u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            bcast->release();
+            releaseBanks();
+            return;
+        }
+        bcast->release();
+    }
+
+    s.stage = 2u;
+    if (!active) {
+        IOMemoryMap *ctrl = mapMmio(kLlccBroadcast + uint64_t(slice) * 4096ull, 0x1000u, true);
+        if (!ctrl) { releaseBanks(); return; }
+        const uintptr_t addr = ctrl->getVirtualAddress();
+        mmioWrite32(addr, 0u, 3u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        mmioWrite32(addr, 0u, 2u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        for (unsigned us = 0; us < 100u; ++us) {
+            active = true;
+            for (unsigned i = 0; i < 4u; ++i) {
+                s.after = mmioRead32(states[i]->getVirtualAddress(), 4u);
+                active &= ((s.after & 0x13u) == 0x11u);
+            }
+            if (active) break;
+            IODelay(1);
+        }
+        if (!active) { ctrl->release(); releaseBanks(); return; }
+        mmioWrite32(addr, 8u, 1u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        ctrl->release();
+    }
+    releaseBanks();
+    s.stage = 3u;
+}
+
+void configureGpuSystemCache()
+{
+    uint32_t enabled = 1u;
+    PE_parse_boot_argn("gpu-system-cache", &enabled, sizeof(enabled));
+    if (enabled != 1u) return;
+
+    activateLlccSlice(gLlccGfx, 9u, false);
+    if (gLlccGfx.stage != 3u) return;
+
+    auto &io = gGmuDevice.io;
+    constexpr uint32_t kSlice = 9u;
+    constexpr uint32_t kRoute0 = (kSlice << 10) | (1u << 8);
+    constexpr uint32_t kRoute1 = kSlice * 0x2108421u;
+    uint32_t prev0 = 0, prev1 = 0;
+    if (cpRead32(&io, TB_CP_GBIF_SCACHE_CNTL0, &prev0) ||
+        cpRead32(&io, TB_CP_GBIF_SCACHE_CNTL1, &prev1) ||
+        prev0 == UINT32_MAX || prev1 == UINT32_MAX) return;
+    if (cpWrite32(&io, TB_CP_GBIF_SCACHE_CNTL1, kRoute1) ||
+        cpWrite32(&io, TB_CP_GBIF_SCACHE_CNTL0, kRoute0) || io.barrier(io.cookie) ||
+        cpRead32(&io, TB_CP_GBIF_SCACHE_CNTL0, &gLlccGfx.route[0]) ||
+        cpRead32(&io, TB_CP_GBIF_SCACHE_CNTL1, &gLlccGfx.route[1]) ||
+        gLlccGfx.route[0] != kRoute0 || gLlccGfx.route[1] != kRoute1) {
+        (void)cpWrite32(&io, TB_CP_GBIF_SCACHE_CNTL0, prev0);
+        (void)cpWrite32(&io, TB_CP_GBIF_SCACHE_CNTL1, prev1);
+        (void)io.barrier(io.cookie);
+        return;
+    }
+    gLlccGfx.stage = 4u;
+    activateLlccSlice(gLlccHtw, 11u, true);
+}
+
 // ---- Stage 9: A750 CP init (GMEM=0x01000000/3MiB, UBWC4 NC, a730_protect, a7xx_pwrup, SQE) ----
 IOReturn enableCpClockGating()
 {
@@ -1172,6 +1337,7 @@ IOReturn initializeCp(bool restarting, uint32_t completed, uint32_t *outRbbm = n
             return kIOReturnIOError;
     }
     if (wr(TB_CP_CP_APERTURE_CNTL_HOST, 0u)) return kIOReturnIOError;
+    configureGpuSystemCache();
 
     if (wr(TB_CP_CP_PROTECT_CNTL, 0x0bu)) return kIOReturnIOError;
     for (unsigned i = 0; i < NATIVE_ADRENO_A740_PROTECT_COUNT; ++i) {
@@ -1274,10 +1440,17 @@ IOReturn stageZap()
     kr = NativeAdrenoMaintainOwnedPages(meta, gZapMeta.bytes, NativeAdrenoClean);
     if (kr != kIOReturnSuccess) return kr;
 
-    const auto rMeta = gpuPasCall(1u, 2u | (2u << 6), gZapMeta.physical, 0u);
+    Tb710fuScmResult rMeta{};
+    for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+        rMeta = gpuPasCall(1u, 2u | (2u << 6), gZapMeta.physical, 0u);
+        if (!rMeta.transport && !rMeta.result) break;
+        if (rMeta.transport != -1) break;
+        IOSleep(10);
+    }
     if (rMeta.transport || rMeta.result) {
-        snprintf(gRepZap, sizeof(gRepZap), "fail pas-init %lld:%llx",
-                 (long long)rMeta.transport, (unsigned long long)rMeta.result);
+        snprintf(gRepZap, sizeof(gRepZap), "fail pas-init %lld:%llx pa=%llx",
+                 (long long)rMeta.transport, (unsigned long long)rMeta.result,
+                 (unsigned long long)gZapMeta.physical);
         return kIOReturnIOError;
     }
     const auto rMem = gpuPasCall(2u, 3u, TB_ZAP_PHYSICAL_BASE, TB_ZAP_RELOCATED_BYTES);
@@ -1857,15 +2030,20 @@ extern "C" void tb710fu_a750_report(void)
     printf("TB710FU A750: VM=[%s] GFX=[%s]\n", gRepClientVm, gRepGraphics);
     printf("TB710FU A750: faults=g:%08x/gmu:%08x/gpu:%08x fences=%u:%u(%u) clients=%u/%u\n",
            gSmmuGlobalFault, gSmmuGmuFault, gSmmuGpuFault, sub, ret, haveFences ? 1u : 0u, opened, closed);
-    printf("TB710FU A750: metal opens=%u grants=%u calls=%u tunnel=%u probes=%u last=%u/%08x bo=%uMiB imp=%uKiB\n",
-           native_adreno_metal_diag.opens, native_adreno_metal_diag.grants, native_adreno_metal_diag.calls,
+    printf("TB710FU A750: metal opens=%u grants=%u busy=%u bad=%u foreign=%u/%x name_rd=%u calls=%u tunnel=%u probes=%u last=%u/%08x bo=%uMiB imp=%uKiB\n",
+           native_adreno_metal_diag.opens, native_adreno_metal_diag.grants,
+           native_adreno_metal_diag.busy, native_adreno_metal_diag.bad,
+           native_adreno_metal_diag.foreign_opens, native_adreno_metal_diag.foreign_type,
+           native_adreno_metal_diag.name_reads, native_adreno_metal_diag.calls,
            native_adreno_metal_diag.tunnel_calls, native_adreno_metal_diag.probes,
            native_adreno_metal_diag.last_selector, native_adreno_metal_diag.last_status,
            native_adreno_bo_memory[4], native_adreno_import_memory[1]);
-    printf("TB710FU A750: metal opener=%s starter=%s report=[%s]\n",
-           native_adreno_metal_diag.opener[0], native_adreno_metal_diag.starter[0],
-           native_adreno_metal_diag.report);
-    printf("TB710FU A750: dcvs state=%u lvl=%u mhz=%u peak=%u busy=%u%% temp=%d.%dC bcl=%u\n",
+    printf("TB710FU A750: metal openers=[%s,%s,%s] starters=[%s,%s,%s] name_reader=%s report=[%s]\n",
+           native_adreno_metal_diag.opener[0], native_adreno_metal_diag.opener[1], native_adreno_metal_diag.opener[2],
+           native_adreno_metal_diag.starter[0], native_adreno_metal_diag.starter[1], native_adreno_metal_diag.starter[2],
+           native_adreno_metal_diag.name_reader, native_adreno_metal_diag.report);
+    printf("TB710FU A750: llcc gfx=%u(v=%08x b=%u r=%04x/%08x) htw=%u dcvs state=%u lvl=%u mhz=%u peak=%u busy=%u%% temp=%d.%dC bcl=%u\n",
+           gLlccGfx.stage, gLlccGfx.version, gLlccGfx.banks, gLlccGfx.route[0], gLlccGfx.route[1], gLlccHtw.stage,
            gDcvsState, native_gpu_dcvs[1],
            native_gpu_dcvs[1] < (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) ? kTbGpuMHz[native_gpu_dcvs[1]] : 0u,
            gDcvsPeakMHz, gDcvsBusy, gDcvsTempDeciC / 10,

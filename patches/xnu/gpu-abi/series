@@ -1,1 +1,3 @@
 0001-tb710fu-adreno-pmap-user-mappings.patch
+0002-tb710fu-scanout-writecombine.patch
+0003-tb710fu-bindfs-rootless-label.patch

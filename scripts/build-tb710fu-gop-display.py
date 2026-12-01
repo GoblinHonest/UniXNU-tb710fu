@@ -408,7 +408,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '                (unsigned)video.v_depth,(unsigned)video.v_rowBytes,(unsigned)video.v_rotate);\n'
          '            return false;\n'
          '        }\n'
-         '        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);\n'
+         '        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapWriteCombineCache);\n'
          '        if(!mapping) {\n'
          '            IOLog("TB710FU GopDisplay: startHardware %s has no device memory at index 0\\n",\n'
          '                provider->getMetaClass()?provider->getMetaClass()->getClassName():"?");\n'
@@ -663,7 +663,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         '// would encode twice, which is why one boot-arg selects one of the three.\n'
         'static inline unsigned native_legacy_gamma_mode(void) {\n'
         '    static unsigned mode=0xffffffffu;\n'
-        '    if(mode==0xffffffffu){unsigned v=0;PE_parse_boot_argn("fb-gamma",&v,sizeof v);mode=v;}\n'
+        '    if(mode==0xffffffffu){unsigned v=2u;PE_parse_boot_argn("fb-gamma",&v,sizeof v);mode=v;}\n'
         '    return mode;\n'
         '}\n'
         'static inline uint32_t native_legacy_srgb_pixel(uint32_t p) {\n'
@@ -714,6 +714,14 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '#include <kern/thread.h>\n#endif\n' + srgb_helper),
         ('!attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanFalse) ||',
          '!attributes->setObject("DefaultColorSpaceIsSRGB",native_legacy_gamma_mode()>=2?kOSBooleanTrue:kOSBooleanFalse) ||'),
+        ('edid[24]=0x02;', 'edid[24]=0x06;'),
+        ('!putNumber(source,"IOMFBMaxCompressedSizeInBytes",0)',
+         '!putNumber(source,"IOMFBMaxCompressedSizeInBytes",0) ||\n'
+         '               !putNumber(source,"IOMFBCompressionSupport",0) ||\n'
+         '               !putNumber(source,"IOMFBAsyncRGBCompressionSupport",0)'),
+        ('setProperty("TimingElements",timings) && ',
+         'setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) && '
+         'setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess && '),
         ('if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),',
          'if(!native_legacy_copy_scanout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),'),
         # The differential copy stores only the bytes that differ, straight from the source:
