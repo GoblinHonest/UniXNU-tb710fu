@@ -138,9 +138,8 @@ kernel_args = [
   "vsync=120",
   "vsync-fixed=1",
   "fb-half=2",
-  "offline-hid-input=1",
   "tb710fu-keys=1",
-  "tb710fu-touch=3",
+  "tb710fu-touch=0",
 ]
 # Force QuartzCore IOMFBDisplay::framebuffer_pixel_format on 26C5035r out of the vmm-present
 # half-float ('RGhA') branch into 8-bit BGRA so WindowServer presents 25.6 MB 8-bit surfaces.
