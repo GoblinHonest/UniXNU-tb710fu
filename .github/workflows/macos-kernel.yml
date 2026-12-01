@@ -48,11 +48,6 @@ jobs:
           python3 scripts/check_usb_cdc_hardware.py
           python3 scripts/check_usb_cdc_transport.py
           python3 scripts/check_boot_mark_names.py
-      - name: Exercise L1 display layout and input host checks
-        run: |
-          set -euo pipefail
-          python3 scripts/check-gop-display-layout.py
-          python3 scripts/check-tb710fu-input-host.py
       - name: Restore Homebrew bottle cache
         id: restore-brew
         continue-on-error: true
@@ -94,6 +89,11 @@ jobs:
         run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
       - name: Initialize the pinned UFS interface headers
         run: git -C .work/UniXNU submodule update --init --depth 1 -- kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer
+      - name: Exercise L1 display layout and input host checks
+        run: |
+          set -euo pipefail
+          python3 scripts/check-gop-display-layout.py
+          python3 scripts/check-tb710fu-input-host.py
       # No restore-keys: an object tree produced by a different patch series must never
       # be reused, and the key is the whole input manifest.  Each cache is independent so
       # a patch edit only costs the XNU compile and keeps the pinned source checkouts.
