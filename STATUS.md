@@ -5,17 +5,21 @@
 
 ## Current Gate
 
-- **Active Gate**: Gate 1 **PASSED** (`dev-gate1-clean-boot`) → Unlocking **L2/L3 (`UniXNU/NativeMetal`)**
+- **Active Gate**: L2/L3 **Stage 4B v5 HARDWARE VERIFIED** (`exp/pl001-native-metal-l2-l3`, native `46727096813`, strict prelink `46731254011`, L3 `NativeMetal@60f4f9f` `46691036600`)
 - **L0 Status**: PASS (`manifests/baseline.lock.json`, 11/11 required artifacts + `--adt-vendor` decoupling + `/arm-io/intc` hard assertions)
-- **L1 Status**: **HARDWARE VERIFIED** (CI Run `46642361157`, `dev@4ab5074`, `kernel.macho` `142,966,784` B `ad3fe2be...`, `verify_kernel_l1.py` + `verify_adt.py` + `DarwinBoot` parser PASS)
-- **L2 / L3 Status**: UNLOCKED FOR NEXT PHASE (`patches/xnu/gpu-abi/`, `external/NativeMetal` submodule)
+- **L1 Status**: **HARDWARE VERIFIED** (CI Run `46642361157`, `dev@4ab5074`)
+- **L2 / L3 Status**: **HARDWARE VERIFIED (macOS 27.3 Lock Screen + Battery + NativeMetal A750)** — zero Turnip/`metal2vulkan`/legacy GPU symbols
 
-## Gate 1 Hardware Verification Evidence (`v4`, `out/pl16-46642361157-gate1-cpu-render-v4-signed/`)
+## Stage 4B v5 Hardware Verification Evidence (`out/pl16-46731254011-l2-l3-stage4b-nativemetal-v5-prelinked-signed/`)
 
-- **Artifacts**: `vendor_boot.img` `ec367021...`, `vbmeta.img` `60997520...`, TrustCache `out/macos-27.3-26C5035r-with-bootshim.trustcache` (`8f09a185...`, zero legacy GPU CDHashes), ADT `eb8d8ea0...` (`Mac17,11`, 5 GiB `0x140000000`, `/arm-io/intc` `arm,gic-v3`).
-- **Verified on TB710FU**: 5 GiB (`pmap_startup` 1,249,639 entries), GICv3/IRQ (`gic=1 irq=1`), UFS + SourceStorage + Data mount (`apfs_boot_util` PASS), `AppleKeyStore` + `SoftwareAES` + `en0`, `TB710FU Keys` (`PON apid=533`, `PM8550-GPIO6 apid=559`), `GopDisplay` (`IOMobileFramebufferLegacy`, 483 vtable slots, `phys=0xd5100000 3200x2000 stride=12800`, user client + mode calls `status=0`), 124 userspace processes (`loginwindow`, `WindowServer`), live `COM5` zero panic.
-- **Cold Reboot Stability**: 3 consecutive full-userspace boots PASS (initial boot + `reboot` cycle 1 & 2); cycle 3 hit known intermittent `dyld[1] check_np ENOMEM` (`count=1`, `COM5` alive, zero panic).
-- **Display Note**: Without a Metal device, `26C5035r` `WindowServer` hits `SkyLight` `___WSSystemCanCompositeWithMetal_block_invoke` (`SIGABRT`) as expected; desktop compositing awaits L2/L3 `NativeMetal`.
+- **Artifacts**: Commit `00f8d7a`, native Run `46727096813`, prelink Run `46731254011` (`kernel.macho` `143,114,240` B `f706f2b6...`, LZMA `24,227,828` B), L3 `NativeMetal@60f4f9f` Run `46691036600` (`gpuaddon.bin` CDHash `1934401776a5cea8f50387bef2a64ce48511c587`), `vendor_boot.img` `a8338c06...` (78 MiB FAT32), `vbmeta.img` `1ea99956...`.
+- **Stability (3/3 Consecutive Boots PASS)**: Boot 1 (`COM5 @ 19.5s`, `6969/6969` transfers), Boot 2 (`COM5 @ 15.1s`, `425/425`), Boot 3 (`COM5 @ 15.1s`, `455/455`) — zero hangs, zero spontaneous reboots, zero panics after `0004` (`cpu_ttep` flush), `0005` (`IOWorkLoop` + `pmap_remove` batch), `0006` (VerifiedRoot), and `build-tb710fu-armcpu.py` (CPU0 SPI-IPI setup).
+- **GPU & Display**: Adreno 750 `stage=9/9 live=1`, `faults=g:0/gmu:0/gpu:0`, `fences=7107:7107(1)`, `calls=31094`, DCVS `231..903 MHz`; `GopDisplay` `cpu8` fence-wait (`gpuwait=1062`, `maxwait=175.8 ms`) + 4-slot `IOMemoryMap` cache (`surfaces=3`), `copy` `2.38 ms` (P-core) to `17.9 ms` (E-core, `avg=11.8 ms`); `120x75` `frame read` confirmed `src == dst` (`0/75` mismatched rows).
+- **Battery / ADSP**: `Tb710fuAdsp` + `Tb710fuPower` (`adsp=2 battery=1`) verified `channel up` -> `published 37-38% 3792-3810 mV`, battery icon visible on lock screen.
+- **Open Visual / Perf Items**:
+  1. Pre-login lock screen gray radial gradient (`148..172`) is macOS 27's default pre-login background under `fb-gamma=2` (no user wallpaper until login; `fb-gamma=1` maps mid-gray `172` -> `213`).
+  2. Top-center Volume HUD pill (`PreloginSystemBa`, `x=58..61, y=1..2`) renders solid `0x000000` black inside GPU `src` IOSurface (not a display-copy bug).
+  3. Copy jitter (`2.4 ms` vs `17.9 ms`) indicates `IOWorkLoop` running on E-cores with `armcpu-edge=0`; test `armcpu-edge=1` / `fb-diff=1` or DPU direct scanout.
 
 ## Latest Passed Baseline Tag
 
@@ -24,4 +28,4 @@
 
 ## Next Action
 
-- Begin L2 (`patches/xnu/gpu-abi/`) and L3 (`external/NativeMetal` submodule) bring-up on a new `exp/plNNN-*` branch from `dev-gate1-clean-boot`.
+- Diagnose why `PreloginSystemBa` top-center Volume HUD renders solid black in GPU `src` (compare `supportsProgrammableBlending` / RenderBox shader behavior) and eliminate E-core copy jitter (`armcpu-edge=1` / `fb-gamma=1`).
