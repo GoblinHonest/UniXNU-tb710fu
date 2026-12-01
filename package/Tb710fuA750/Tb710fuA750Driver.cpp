@@ -118,6 +118,16 @@ IOMemoryDescriptor *native_gop_handoff_memory(void)
 {
     return nullptr;
 }
+
+// Optional UFS pipeline-cache export hook (NativeAdrenoPublish.cpp declares it
+// weak_import, which static XNU ld requires resolved). Returning -1 matches the
+// absent-provider behavior when optional UFS BootLog export is disabled.
+int boot_log_export_put(uint32_t generation, uint32_t total, uint32_t offset,
+                        const void *data, uint32_t size)
+{
+    (void)generation; (void)total; (void)offset; (void)data; (void)size;
+    return -1;
+}
 }
 
 namespace {
