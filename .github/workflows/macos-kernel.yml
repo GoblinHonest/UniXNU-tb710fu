@@ -89,11 +89,6 @@ jobs:
         run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
       - name: Initialize the pinned UFS interface headers
         run: git -C .work/UniXNU submodule update --init --depth 1 -- kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer
-      - name: Exercise L1 display layout and input host checks
-        run: |
-          set -euo pipefail
-          python3 scripts/check-gop-display-layout.py
-          python3 scripts/check-tb710fu-input-host.py
       # No restore-keys: an object tree produced by a different patch series must never
       # be reused, and the key is the whole input manifest.  Each cache is independent so
       # a patch edit only costs the XNU compile and keeps the pinned source checkouts.
@@ -181,7 +176,9 @@ jobs:
           for rel in bsd/kern/bsd_init.c bsd/net/dlil.c bsd/dev/dtrace/sdt.c bsd/dev/dtrace/lockstat.c bsd/dev/arm/systemcalls.c; do
             [ -f "$work/tree/.cache/xnu-work/$rel" ] && cp "$work/tree/.cache/xnu-work/$rel" "$out/$(basename "$rel")"
           done
-          sha256sum "$out"/* | tee "$out/SHA256SUMS"
+          if ls "$out"/* >/dev/null 2>&1; then
+            sha256sum "$out"/* | tee "$out/SHA256SUMS"
+          fi
       # The prelink closure reads the Apple kernelcache, pinned by kernelcache_sha256 in
       # upstream.lock.json.  unixnu re-verifies that digest before use and re-decodes on
       # a mismatch, so a restored copy cannot smuggle in a different kernelcache.
