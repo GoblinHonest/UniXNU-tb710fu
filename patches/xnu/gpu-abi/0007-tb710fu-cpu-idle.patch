@@ -12,7 +12,7 @@ diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
 index 1111111..2222222 100644
 --- a/osfmk/kern/processor.c
 +++ b/osfmk/kern/processor.c
-@@ -2032,3 +2032,20 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
+@@ -2032,3 +2032,22 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
  }
  
  #endif /* defined(__arm64__) */

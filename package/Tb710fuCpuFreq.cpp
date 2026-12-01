@@ -24,8 +24,8 @@
 #include <pexpert/pexpert.h>
 
 extern "C" {
-extern uint64_t tb710fu_cpu_idle_mach(int cpu) __attribute__((weak_import));
-extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+extern uint64_t tb710fu_cpu_idle_mach(int cpu);
+extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 }
 
 namespace {
@@ -197,7 +197,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t lastIdle[kCpus] = {};
     uint64_t lastT = mach_absolute_time();
     for (unsigned c = 0; c < kCpus; ++c) {
-        lastIdle[c] = tb710fu_cpu_idle_mach ? tb710fu_cpu_idle_mach(static_cast<int>(c)) : 0;
+        lastIdle[c] = tb710fu_cpu_idle_mach(static_cast<int>(c));
     }
     unsigned cur[kDomains] = {};
     unsigned down[kDomains] = {};
@@ -209,7 +209,8 @@ void governorThread(void *, wait_result_t) {
 
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
-    uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0;
+    uint32_t submits = 0, retired = 0;
+    native_adreno_fences(&submits, &retired);
 
     uint64_t winNs = 0;
     uint64_t khzNs[kDomains] = {};
@@ -224,19 +225,21 @@ void governorThread(void *, wait_result_t) {
         lastT = t;
         if (!dt) continue;
 
-        if (frameAbs && &native_adreno_method_stats) {
-            const uint32_t now = native_adreno_method_stats[5][0];
-            if (now != submits) {
-                frameEnd = t + frameAbs;
+        if (frameAbs) {
+            uint32_t now = 0, retNow = 0;
+            if (native_adreno_fences(&now, &retNow)) {
+                if (now != submits) {
+                    frameEnd = t + frameAbs;
+                }
+                submits = now;
             }
-            submits = now;
         }
         const bool framing = t < frameEnd;
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
         uint64_t busy[kDomains] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
-            const uint64_t idle = tb710fu_cpu_idle_mach ? tb710fu_cpu_idle_mach(static_cast<int>(c)) : 0;
+            const uint64_t idle = tb710fu_cpu_idle_mach(static_cast<int>(c));
             const uint64_t di = idle - lastIdle[c];
             lastIdle[c] = idle;
             const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
@@ -382,16 +385,16 @@ extern "C" void tb710fu_cpufreq_start(void) {
     /* Boost all domains out of any 499 MHz boot floor immediately during boot. */
     initEnabledWindows(gMode >= 3);
     gStage = 2;
-    printf("TB710FU cpufreq: mode=%u d0=%u->%u d1=%u->%u d2=%u->%u d3=%u->%u L3=%u MHz\n",
-           gMode,
-           gDomain[0].preKHz / 1000, gDomain[0].votedKHz / 1000,
-           gDomain[1].preKHz / 1000, gDomain[1].votedKHz / 1000,
-           gDomain[2].preKHz / 1000, gDomain[2].votedKHz / 1000,
-           gDomain[3].preKHz / 1000, gDomain[3].votedKHz / 1000,
-           gL3.votedKHz / 1000);
+    IOLog("TB710FU cpufreq: mode=%u d0=%u->%u d1=%u->%u d2=%u->%u d3=%u->%u L3=%u MHz\n",
+          gMode,
+          gDomain[0].preKHz / 1000, gDomain[0].votedKHz / 1000,
+          gDomain[1].preKHz / 1000, gDomain[1].votedKHz / 1000,
+          gDomain[2].preKHz / 1000, gDomain[2].votedKHz / 1000,
+          gDomain[3].preKHz / 1000, gDomain[3].votedKHz / 1000,
+          gL3.votedKHz / 1000);
     IOLockUnlock(gLock);
 
-    if (gMode >= 4 && tb710fu_cpu_idle_mach) {
+    if (gMode >= 4) {
         thread_t thread = THREAD_NULL;
         if (kernel_thread_start(governorThread, nullptr, &thread) == KERN_SUCCESS) {
             thread_deallocate(thread);
