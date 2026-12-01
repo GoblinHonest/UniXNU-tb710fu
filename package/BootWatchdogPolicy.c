@@ -221,18 +221,6 @@ extern volatile uint32_t native_aes_kat_status __attribute__((weak_import));
 extern volatile uint32_t native_aes_registered __attribute__((weak_import));
 extern volatile uint32_t native_aes_completed __attribute__((weak_import));
 extern volatile uint32_t native_aes_nonce_key_uses __attribute__((weak_import));
-extern volatile uint32_t tb710fu_pid1_sc_count __attribute__((weak_import));
-extern volatile uint32_t tb710fu_pid1_sc_in __attribute__((weak_import));
-extern volatile uint32_t tb710fu_pid1_sc_cur __attribute__((weak_import));
-extern volatile uint64_t tb710fu_pid1_sc_arg0 __attribute__((weak_import));
-extern volatile uint64_t tb710fu_pid1_sc_arg1 __attribute__((weak_import));
-extern volatile uint32_t tb710fu_pid1_sc_ring[16] __attribute__((weak_import));
-/* patch 0053: full-argument ring for the dyld cache retry loop. */
-extern volatile uint64_t tb710fu_dyld_probe[64] __attribute__((weak_import));
-extern volatile uint32_t tb710fu_dyld_probe_idx __attribute__((weak_import));
-extern volatile uint8_t tb710fu_dyld_probe_head[32] __attribute__((weak_import));
-extern volatile uint32_t tb710fu_dyld_probe_head_ok __attribute__((weak_import));
-extern volatile uint32_t tb710fu_pid1_sc_idx __attribute__((weak_import));
 
 void
 tb710fu_dump_procs(void)
@@ -244,68 +232,6 @@ tb710fu_dump_procs(void)
            &native_aes_registered ? native_aes_registered : 0u,
            &native_aes_completed ? native_aes_completed : 0u,
            &native_aes_nonce_key_uses ? native_aes_nonce_key_uses : 0u);
-    if (&tb710fu_pid1_sc_count) {
-        printf("TB710FU PID1: sc=%u in=%u cur=%u arg0=0x%llx arg1=0x%llx\n",
-               tb710fu_pid1_sc_count, tb710fu_pid1_sc_in, tb710fu_pid1_sc_cur,
-               (unsigned long long)tb710fu_pid1_sc_arg0,
-               (unsigned long long)tb710fu_pid1_sc_arg1);
-        uint32_t idx = tb710fu_pid1_sc_idx;
-        printf("TB710FU PID1 RING:");
-        for (uint32_t i = 0; i < 16u; ++i) {
-            uint32_t v = tb710fu_pid1_sc_ring[(idx + i) & 15u];
-            if (v) {
-                printf(" %u:%u", v >> 16, v & 0xffffu);
-            }
-        }
-    if (&tb710fu_dyld_probe_idx) {
-        /* Groups of four u64 written round-robin by patch 0053, oldest
-         * first. Tag chars spell what the call was; the fields differ per
-         * tag, so decode with the tag in hand:
-         *   OATN  openat : a=path, b=flags, c=returned fd
-         *   MMAP  mmap   : a=(prot<<32)|flags, b=fd, c=returned address
-         *   FNCT  fcntl  : a=fd, b=cmd, c=return value
-         *   MUNM  munmap : a=addr, b=len
-         */
-        uint32_t di = tb710fu_dyld_probe_idx;
-        printf("TB710FU DYLDPROBE: idx=%u groups=%u\n", di, di / 4u);
-        for (uint32_t g = 0; g < 16u; ++g) {
-            uint32_t s = (di + g * 4u) & 63u;
-            uint64_t tag = tb710fu_dyld_probe[s];
-            if (tag == 0) {
-                continue;
-            }
-            printf("TB710FU DYLDPROBE: %c%c%c%c a=0x%llx b=0x%llx c=0x%llx\n",
-                   (char)(tag >> 24), (char)(tag >> 16),
-                   (char)(tag >> 8), (char)tag,
-                   (unsigned long long)tb710fu_dyld_probe[(s + 1u) & 63u],
-                   (unsigned long long)tb710fu_dyld_probe[(s + 2u) & 63u],
-                   (unsigned long long)tb710fu_dyld_probe[(s + 3u) & 63u]);
-        }
-        if (&tb710fu_dyld_probe_head_ok && tb710fu_dyld_probe_head_ok) {
-            /* First 32 bytes of the most recent mmap. Compare with the file
-             * header read via cat: 'dyld_v1  arm64e' should appear at offset
-             * 0, mappingOffset at 0x10 and mappingCount at 0x14. */
-            printf("TB710FU DYLDPROBE HEAD:");
-            for (uint32_t k = 0; k < 32u; ++k) {
-                printf(" %02x", (unsigned)tb710fu_dyld_probe_head[k]);
-            }
-            printf("\n");
-            printf("TB710FU DYLDPROBE HEADASCII: %c%c%c%c%c%c%c%c\n",
-                   (char)tb710fu_dyld_probe_head[0],
-                   (char)tb710fu_dyld_probe_head[1],
-                   (char)tb710fu_dyld_probe_head[2],
-                   (char)tb710fu_dyld_probe_head[3],
-                   (char)tb710fu_dyld_probe_head[4],
-                   (char)tb710fu_dyld_probe_head[5],
-                   (char)tb710fu_dyld_probe_head[6],
-                   (char)tb710fu_dyld_probe_head[7]);
-        } else {
-            printf("TB710FU DYLDPROBE HEAD: none\n");
-        }
-        printf("TB710FU DYLDPROBE: end\n");
-    }
-        printf("\n");
-    }
     for (int pid = 1; pid <= 256; ++pid) {
         proc_t p = proc_find(pid);
         if (p != PROC_NULL) {
