@@ -18,3 +18,9 @@ __pycache__/
 *.dbr
 *.macho
 .local/adt/
+scratch/
+inputs/
+*.log
+*-checkpoints/
+*debug_trace*
+
