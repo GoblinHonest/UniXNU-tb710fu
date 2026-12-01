@@ -108,9 +108,39 @@ lba_bytes = 4096
 # Evidence: docs/MEMORY_MAP_8GB.md, scripts/check-tb710fu-memory-map.py
 [payload]
 # The FatFs volume DarwinBoot mounts from vendor_boot. 86 MiB holds the LZMA kernel (~24.2 MiB),
-# the macOS Data seed (~21.8 MiB), the TrustCache (~451 KiB) and the combined ADSP + GPU Metal
-# addon (~36.6 MiB) while staying inside the vendor_boot partition budget.
+# the macOS Data seed (~21.8 MiB), the TrustCache (~451 KiB) and future addons while staying
+# inside the vendor_boot partition budget.
 size_mib = 86
+# Gate 1 clean GopFramebuffer + CPU-present & input boot-args (zero legacy GPU stack).
+# To switch to NativeMetal in L2/L3, remove "offline-legacy-cpu-present=1" and add the
+# NativeMetal presentation/GPU switches here without modifying patches/xnu/core/.
+kernel_args = [
+  "native-source-storage=1",
+  "native-ufs-root=1",
+  "tb710fu-cdc=1",
+  "sheng-data-persist=2",
+  "smp=1",
+  "armcpu-spi-ipi=1",
+  "armcpu-self-ipi=1",
+  "aks=1",
+  "aks-sls=3",
+  "disable-watchdogd=1",
+  "apfs-boot-shim=1",
+  "tb710fu-gop=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-pm=1",
+  "offline-legacy-phase=4",
+  "offline-legacy-register=1",
+  "offline-legacy-cpu-present=1",
+  "vsync=120",
+  "vsync-fixed=1",
+  "fb-half=2",
+  "offline-hid-input=1",
+  "tb710fu-keys=1",
+  "tb710fu-touch=3",
+]
 # Force QuartzCore IOMFBDisplay::framebuffer_pixel_format on 26C5035r out of the vmm-present
 # half-float ('RGhA') branch into 8-bit BGRA so WindowServer presents 25.6 MB 8-bit surfaces.
 text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]
