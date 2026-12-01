@@ -31,7 +31,7 @@ index 20fd0c2..b92b485 100644
  #include "RootCommands.h"
  
  // Bring the live controller up for reading: map, SMMU pass-through for the UFS stream, take over
-@@ -1268,7 +1283,7 @@ static bool hostBringUp (const char **why)
+@@ -1268,18 +1283,18 @@ static bool hostBringUp (const char **why)
        *why = "wake (START STOP UNIT)";
        return false;
      }
@@ -40,6 +40,18 @@ index 20fd0c2..b92b485 100644
    }
    gRootDiagnostic.stage = "LUN ready";
    for (unsigned attempt = 0; attempt < 20; attempt++) {
+     uint8_t tur[6] = { 0, 0, 0, 0, 0, 0 };
+     uint32_t scsi = 0;
+     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
+       gHost.ready = true;
+       return true;
+     }
+     if (gHost.poisoned) break;
+-    IOSleep (10);
++    hostSpinUs (10000);
+   }
+   gHost.ready = false;
+   *why = "LUN 0 not ready";
 diff --git a/RootCommands.h b/RootCommands.h
 index 2cebfac..5bfd2d3 100644
 --- a/RootCommands.h
