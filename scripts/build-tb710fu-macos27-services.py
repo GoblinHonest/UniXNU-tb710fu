@@ -213,6 +213,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (gen_aes, ['-DNATIVE_AES_DARWIN26=1']),
         (device / 'package/AppleKeyStoreHooks.cpp', []),
         (device / 'package/Tb710fuEthernet.cpp', []),
+        (device / 'package/Tb710fuCpuFreq.cpp', []),
         (device / 'package/Macos27Services.cpp', []),
     ]
     objects = []

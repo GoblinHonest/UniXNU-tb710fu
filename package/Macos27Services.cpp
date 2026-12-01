@@ -14,6 +14,7 @@ extern "C" void tb710fu_aes_meta_init(void) __asm__("__GLOBAL__sub_I_NativeAES.c
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp") __attribute__((weak_import));
 extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
+extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_ethernet_probe(void) __attribute__((weak_import));
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" IOService *native_aes_allocate(void);
@@ -109,6 +110,12 @@ extern "C" void native_tb710fu_services_start(void)
         } else {
             printf("TB710FU Services: SoftwareAES alloc failed\n");
         }
+    }
+
+    /* SM8650 4-domain CPU EPSS + L3 DVFS: lifts A720-high (cpu1/cpu2) out of the
+     * 499 MHz boot floor and scales dynamically with load and GPU frame activity. */
+    if (tb710fu_cpufreq_start) {
+        tb710fu_cpufreq_start();
     }
 
     /* Ethernet (en0): macOS IOTimeSyncFamily derives the TimeSync clock ID from an

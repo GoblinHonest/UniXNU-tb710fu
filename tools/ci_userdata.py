@@ -80,6 +80,8 @@ def main():
     ap.add_argument("--data-user", default="",
                     help="NAME:PASSWORD for the local administrator; empty keeps the seed "
                          "accountless and relies on --skip-setup only")
+    ap.add_argument("--auto-login", action="store_true",
+                    help="enable macOS autoLoginUser + kcpassword for --data-user")
     ap.add_argument("--data-seed-in", type=Path,
                     help="grow this existing packed seed instead of creating one")
     ap.add_argument("--os-image", type=Path,
@@ -258,6 +260,8 @@ def build_data_seed(args, source, work, output, env, common, driver):
                "--gib", str(gib), "--skip-setup", "--volume-uuid", args.volume_uuid]
         if dh:
             cmd += ["--user", args.data_user]
+            if args.auto_login:
+                cmd += ["--auto-login"]
         log = output / "data-seed-build.log"
         with log.open("w") as s:
             r = subprocess.run(["sudo", "-E", *[str(c) for c in cmd]], cwd=source,
