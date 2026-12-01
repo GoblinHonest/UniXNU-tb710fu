@@ -17,6 +17,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
+#include <kern/clock.h>
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
@@ -688,10 +689,21 @@ extern "C" void native_legacy_transfer_observed(IOReturn status, const void *req
     }
 }
 
+volatile uint64_t gCopyCount;
+volatile uint64_t gCopyTicksLast;
+volatile uint64_t gCopyTicksMax;
+volatile uint64_t gCopyTicksSum;
+volatile uint64_t gCopyBytesLast;
+
 extern "C" void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes)
 {
-    (void)ticks;
-    (void)bytes;
+    gCopyCount = gCopyCount + 1;
+    gCopyTicksLast = ticks;
+    gCopyTicksSum = gCopyTicksSum + ticks;
+    gCopyBytesLast = bytes;
+    if (ticks > gCopyTicksMax) {
+        gCopyTicksMax = ticks;
+    }
 }
 
 extern "C" uint64_t native_legacy_gop_sample_begin(uint32_t *before, unsigned capacity,
@@ -915,9 +927,21 @@ extern "C" void tb710fu_gop_display_report(void)
            "surfaces=%u checked=%u\n",
            native_legacy_direct[0], native_legacy_direct[1], native_legacy_direct[2],
            native_legacy_direct[6], native_legacy_direct[7], native_legacy_direct[8],
-           native_legacy_direct[9], native_legacy_direct[5], native_legacy_direct[11],
+           native_legacy_direct[9], native_legacy_direct[10], native_legacy_direct[11],
            native_legacy_direct[12], native_legacy_direct[13],
            native_legacy_surfaces[0], native_legacy_surfaces[1]);
+    {
+        uint64_t lastNs = 0, maxNs = 0, sumNs = 0;
+        const uint64_t cnt = gCopyCount;
+        absolutetime_to_nanoseconds(gCopyTicksLast, &lastNs);
+        absolutetime_to_nanoseconds(gCopyTicksMax, &maxNs);
+        absolutetime_to_nanoseconds(gCopyTicksSum, &sumNs);
+        printf("TB710FU GopDisplay: copy n=%llu bytes=%llu last_us=%llu avg_us=%llu max_us=%llu\n",
+               (unsigned long long)cnt, (unsigned long long)gCopyBytesLast,
+               (unsigned long long)(lastNs / 1000ull),
+               (unsigned long long)(cnt ? (sumNs / 1000ull) / cnt : 0ull),
+               (unsigned long long)(maxNs / 1000ull));
+    }
 
     if (!__atomic_load_n(&gPixelSampleEnabled, __ATOMIC_RELAXED) || !lockPixelSampleResult()) return;
     const auto sample = gPixelSampleResult;

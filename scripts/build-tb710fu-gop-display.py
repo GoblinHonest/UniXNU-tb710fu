@@ -733,6 +733,147 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         if text.count(before) != 1:
             raise SystemExit('NativeLegacyDisplay.cpp color patch anchor changed: ' + before.split('\n')[0])
         text = text.replace(before, after, 1)
+
+    # Fix two CPU-scanout defects observed on TB710FU Stage 4B v4:
+    # 1. WindowServer submits swaps as soon as its Metal command buffer is scheduled,
+    #    before Adreno 750 finishes rendering. Upstream only called gpuWrote() on the
+    #    directOn (DPU scanout) path, so the cpu8 copy read half-drawn / black HUDs.
+    #    Create fenceTimer unconditionally and wait on gpuWrote(request) before copying.
+    # 2. Upstream mapped and unmapped 6,400 pages (25.6 MB) on every swap, causing
+    #    per-frame 8-CPU TLB shootdowns and severe animation stutter. Cache up to 4
+    #    read-only IOMemoryMap views (matching WindowServer's swapchain) and release
+    #    them on LRU eviction, stop(), and free(). Narrow flush_dcache64 to the active
+    #    plane bytes.
+    perf_patches = (
+        ('    IOTimerEventSource *fenceTimer=nullptr;\n',
+         '    IOTimerEventSource *fenceTimer=nullptr;\n'
+         '    struct TbSourceView {IOMemoryDescriptor *memory;IOMemoryMap *view;uint64_t used;};\n'
+         '    static constexpr unsigned kTbSources=4;\n'
+         '    TbSourceView tbSources[kTbSources]={};\n'
+         '    uint64_t tbSourceClock=0;\n'
+         '    static bool tbGopFenceWaitEnabled() {\n'
+         '        static int cached=-1;\n'
+         '        if(cached<0) {\n'
+         '            unsigned gpuMetal=0,wait=1;\n'
+         '            PE_parse_boot_argn("gpu-metal",&gpuMetal,sizeof(gpuMetal));\n'
+         '            PE_parse_boot_argn("tb710fu-gop-fence-wait",&wait,sizeof(wait));\n'
+         '            cached=(gpuMetal!=0 && wait!=0)?1:0;\n'
+         '        }\n'
+         '        return cached!=0;\n'
+         '    }\n'
+         '    void tbClearSources() {\n'
+         '        for(unsigned i=0;i<kTbSources;++i) {\n'
+         '            OSSafeReleaseNULL(tbSources[i].view);\n'
+         '            OSSafeReleaseNULL(tbSources[i].memory);\n'
+         '            tbSources[i].used=0;\n'
+         '        }\n'
+         '    }\n'
+         '    IOMemoryMap *tbMapSource(IOMemoryDescriptor *memory) {\n'
+         '        if(!memory)return nullptr;\n'
+         '        ++tbSourceClock;\n'
+         '        for(unsigned i=0;i<kTbSources;++i) {\n'
+         '            if(tbSources[i].memory==memory && tbSources[i].view) {\n'
+         '                tbSources[i].used=tbSourceClock;\n'
+         '                return tbSources[i].view;\n'
+         '            }\n'
+         '        }\n'
+         '        unsigned pick=0;\n'
+         '        for(unsigned i=0;i<kTbSources;++i) {\n'
+         '            if(!tbSources[i].view){pick=i;break;}\n'
+         '            if(tbSources[i].used<tbSources[pick].used)pick=i;\n'
+         '        }\n'
+         '        IOMemoryMap *view=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
+         '        if(!view || !view->getVirtualAddress()){OSSafeReleaseNULL(view);return nullptr;}\n'
+         '        OSSafeReleaseNULL(tbSources[pick].view);\n'
+         '        OSSafeReleaseNULL(tbSources[pick].memory);\n'
+         '        memory->retain();\n'
+         '        tbSources[pick]={memory,view,tbSourceClock};\n'
+         '        return view;\n'
+         '    }\n'),
+        ('        const bool known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):\n'
+         '            (&native_adreno_fences && native_adreno_fences(&submitted,&retired));\n',
+         '        const bool known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):\n'
+         '            (&native_adreno_fences && native_adreno_fences(&submitted,&retired));\n'
+         '        if(!known && detail[2]==0 && !fenceCaptured){fenceFor=nullptr;return true;}\n'),
+        ('    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);native_legacy_parent_free(this);}\n',
+         '    void free() override {stopVsync();tbClearSources();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);native_legacy_parent_free(this);}\n'),
+        ('    void stop(IOService *provider) override {\n'
+         '        stopVsync();\n',
+         '    void stop(IOService *provider) override {\n'
+         '        stopVsync();tbClearSources();\n'),
+        ('        startVsync();startDirect();return true;\n',
+         '        startVsync();startDirect();\n'
+         '        if(!fenceTimer) {\n'
+         '            IOWorkLoop *loop=getWorkLoop();\n'
+         '            IOTimerEventSource *timer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
+         '            if(timer && loop->addEventSource(timer)==kIOReturnSuccess)fenceTimer=timer;\n'
+         '            else OSSafeReleaseNULL(timer);\n'
+         '        }\n'
+         '        return true;\n'),
+        ('        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
+         '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
+         '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
+         '        }\n'
+         '        uint64_t sourceOffset=0,sourceBytes=0;\n'
+         '        const uintptr_t sourceAddress=(uintptr_t)source->getVirtualAddress();\n'
+         '        if(!tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,height,source->getLength(),&sourceOffset,&sourceBytes) ||\n'
+         '           sourceOffset>UINTPTR_MAX-sourceAddress) {\n'
+         '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '        }\n'
+         '        const void *sourcePixels=(const void *)(sourceAddress+sourceOffset);\n'
+         '        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);\n',
+         '        if(fenceTimer && tbGopFenceWaitEnabled() && !gpuWrote(request)){transferred=true;return;}\n'
+         '        IOMemoryMap *source=tbMapSource(memory);\n'
+         '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
+         '            native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
+         '        }\n'
+         '        uint64_t sourceOffset=0,sourceBytes=0;\n'
+         '        const uintptr_t sourceAddress=(uintptr_t)source->getVirtualAddress();\n'
+         '        if(!tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,height,source->getLength(),&sourceOffset,&sourceBytes) ||\n'
+         '           sourceOffset>UINTPTR_MAX-sourceAddress) {\n'
+         '            native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '        }\n'
+         '        const void *sourcePixels=(const void *)(sourceAddress+sourceOffset);\n'
+         '        flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n'),
+        ('            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n',
+         '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'),
+        ('            if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,\n'
+         '                sourcePixels,sourceBytes,sourceStride,width,height)) {\n'
+         '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '            }\n',
+         '            if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,\n'
+         '                sourcePixels,sourceBytes,sourceStride,width,height)) {\n'
+         '                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '            }\n'),
+        ('            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);\n',
+         '            shadowValid=false;transferred=true;countFormat(9);\n'),
+        ('        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+         '            bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+         '            source->getLength(),sourceStride,width,height)) {\n'
+         '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '        }\n'
+         '        if(!native_legacy_prepare_scanout()) {\n'
+         '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+         '        }\n',
+         '        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+         '            bootMapping->getLength(),video.v_rowBytes,sourcePixels,\n'
+         '            sourceBytes,sourceStride,width,height)) {\n'
+         '            native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '        }\n'
+         '        if(!native_legacy_prepare_scanout()) {\n'
+         '            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
+         '        }\n'),
+        ('                if(captureFrame)native_legacy_gop_frame_abort();\n'
+         '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n',
+         '                if(captureFrame)native_legacy_gop_frame_abort();\n'
+         '                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'),
+        ('        OSSafeReleaseNULL(source);transferred=true;countFormat(8);\n',
+         '        transferred=true;countFormat(8);\n'),
+    )
+    for before, after in perf_patches:
+        if text.count(before) != 1:
+            raise SystemExit('NativeLegacyDisplay.cpp perf patch anchor changed: ' + before.split('\n')[0])
+        text = text.replace(before, after, 1)
     return text
 
 

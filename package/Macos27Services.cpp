@@ -11,6 +11,9 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void tb710fu_aks_meta_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" void tb710fu_aes_meta_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");
+extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp") __attribute__((weak_import));
+extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_ethernet_probe(void) __attribute__((weak_import));
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" IOService *native_aes_allocate(void);
@@ -69,6 +72,9 @@ extern "C" void native_tb710fu_services_start(void)
     if (aesParentOk) {
         tb710fu_aes_meta_init();
     }
+    if (tb710fu_battery_meta_init) {
+        tb710fu_battery_meta_init();
+    }
     OSReturn status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess) {
         printf("TB710FU Services: postModLoad failed %x\n", status);
@@ -122,6 +128,19 @@ extern "C" void native_tb710fu_services_start(void)
      * runs later in cdc_display_thread once COM5 is live and root has settled. */
     if (tb710fu_a750_prepare_firmware) {
         tb710fu_a750_prepare_firmware();
+    }
+
+    /* ADSP: reads adsp=1/2 boot-arg, pre-inflates adsp.mbn/adsp_dtb.mbn from the
+     * NGPUADD2 RAM addon before launchd exec releases it, and starts GLINK. Runs
+     * ahead of the battery so the PMIC GLINK channel can register before open. */
+    if (tb710fu_adsp_probe) {
+        tb710fu_adsp_probe();
+    }
+
+    /* Battery: reads battery=1 boot-arg and registers Tb710fuBattery (IOPMPowerSource)
+     * over the ADSP PMIC GLINK transport for lock-screen / menu-bar charge state. */
+    if (tb710fu_battery_start) {
+        tb710fu_battery_start();
     }
 
     /* Display bring-up used to run here unconditionally, about 1.5 s before the
