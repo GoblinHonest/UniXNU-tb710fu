@@ -42,22 +42,9 @@ uint32_t attempted;
 // cannot show which call blocks. Each step writes a text line into the live
 // capture ring (the console tap on printf) and immediately refreshes the
 // on-screen scroll log. The refresh is synchronous because a halted path may
-// hold a lock or disable interrupts, in which case the checkpoint worker never
-// runs and a ring-only printf would stay invisible.
-//
-// The provider is a weak, conditional reference, matching the conditional
-// strong hook in patch 0011: standalone archive builds that do not link the
-// live-log archive still compile and archive with no undefined strong symbol,
-// while a kernel link carrying that archive binds it. The provider itself is
-// gated at runtime by tb710fu-live-log / tb710fu-live-checkpoints boot args.
-extern "C" void tb710fu_live_log_checkpoint_text(const char *stage)
-    __attribute__((weak_import));
-
 #define TB710FU_SS_STEP(label)                                    \
     do {                                                          \
         printf("TB710FU SourceStorage: " label "\n");             \
-        if (tb710fu_live_log_checkpoint_text)                     \
-            tb710fu_live_log_checkpoint_text("ss-" label);        \
     } while (0)
 
 // The generated public base implementation registers below the original class.

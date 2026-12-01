@@ -11,12 +11,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void tb710fu_aks_meta_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" void tb710fu_aes_meta_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");
-extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp") __attribute__((weak_import));
-extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_ethernet_probe(void) __attribute__((weak_import));
-#if defined(XNU_TB710FU_ADSP) && XNU_TB710FU_ADSP
-extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
-#endif
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" IOService *native_aes_allocate(void);
 extern "C" void native_tb710fu_gop_display_start(void);
@@ -24,24 +19,7 @@ extern "C" void native_tb710fu_gop_display_start(void);
  * start the display itself once its platform is live. Weak, so a build without
  * that archive keeps the unconditional start below. */
 extern "C" int tb710fu_cdc_owns_display(void) __attribute__((weak_import));
-/* GPU/Metal milestone 1 (package/Tb710fuGpu). Weak, so a kernel built without
- * that archive keeps the same boot: probe resolves IOGraphicsFamily's
- * IOAccelerator before the metaclass window, meta_init installs the two
- * metaclasses inside it, and start publishes the accelerator only when
- * gpu-metal=1 (it reads the argument itself). */
-extern "C" int tb710fu_gpu_probe(void) __attribute__((weak_import));
-extern "C" void tb710fu_gpu_meta_init(void) __attribute__((weak_import));
-extern "C" void tb710fu_gpu_power_meta_init(void) __attribute__((weak_import));
-extern "C" void tb710fu_gpu_start(void) __attribute__((weak_import));
-/* Peripheral bring-up archives (all boot-arg gated, default OFF). */
-extern "C" void tb710fu_wifi_probe(void) __attribute__((weak_import));
-extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp") __attribute__((weak_import));
-extern "C" void tb710fu_audio_start(void) __attribute__((weak_import));
 extern "C" int tb710fu_input_start(void) __attribute__((weak_import));
-extern "C" void tb710fu_bluetooth_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBluetooth.cpp") __attribute__((weak_import));
-extern "C" void tb710fu_bluetooth_probe(void) __attribute__((weak_import));
-extern "C" void tb710fu_platform_meta_all(void) __attribute__((weak_import));
-extern "C" void tb710fu_platform_services_start(void) __attribute__((weak_import));
 extern "C" volatile uint32_t native_aes_kat_status;
 extern "C" volatile uint32_t native_aes_registered;
 extern "C" volatile uint32_t native_aes_interface_status;
@@ -80,14 +58,6 @@ extern "C" void native_tb710fu_services_start(void)
         gAesParent = aesMeta;
     }
 
-    /* GPU: the accelerator's parent is a prelinked IOGraphicsFamily class, so it
-     * is resolved first, while the kernel still blocks on this boot thread; its
-     * metaclass is then installed inside the window with every other
-     * constructor of the module. Both calls read gpu-metal/gpu-power and stay
-     * silent when neither is asked. */
-    if (tb710fu_gpu_probe) {
-        tb710fu_gpu_probe();
-    }
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
         printf("TB710FU Services: preModLoad failed\n");
@@ -96,27 +66,6 @@ extern "C" void native_tb710fu_services_start(void)
     tb710fu_aks_meta_init();
     if (aesParentOk) {
         tb710fu_aes_meta_init();
-    }
-    if (tb710fu_gpu_meta_init) {
-        tb710fu_gpu_meta_init();
-    }
-    if (tb710fu_gpu_power_meta_init) {
-        tb710fu_gpu_power_meta_init();
-    }
-    /* The battery's IOKit metaclass lives in its own archive; installing it before postModLoad keeps every
-     * constructor of this module in the same registration pass. Weak, so a kernel without that archive still
-     * loads. */
-    if (tb710fu_battery_meta_init) {
-        tb710fu_battery_meta_init();
-    }
-    if (tb710fu_audio_meta_init) {
-        tb710fu_audio_meta_init();
-    }
-    if (tb710fu_bluetooth_meta_init) {
-        tb710fu_bluetooth_meta_init();
-    }
-    if (tb710fu_platform_meta_all) {
-        tb710fu_platform_meta_all();
     }
     OSReturn status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess) {
@@ -154,29 +103,6 @@ extern "C" void native_tb710fu_services_start(void)
         }
     }
 
-#if defined(XNU_TB710FU_ADSP) && XNU_TB710FU_ADSP
-    /* ADSP: the thread reads the adsp=1/2 boot argument itself, surveys (1) or starts the DSP and brings up GLINK (2).
-     * It runs ahead of the battery so the battery's channel can be registered before the DSP opens it. */
-    if (tb710fu_adsp_probe) {
-        tb710fu_adsp_probe();
-    }
-#endif
-
-    /* Battery: the service checks the battery=1 boot argument itself, prints its ADT survey, and stays unregistered
-     * when the PMIC GLINK transport (the ADSP archive) is not part of this kernel. */
-    if (tb710fu_battery_start) {
-        tb710fu_battery_start();
-    }
-
-    /* GPU/Metal: reads gpu-power/gpu-metal itself. With gpu-power it surveys the
-     * ADT and the payload addon and, at level 2, publishes the power-domain node;
-     * with gpu-metal=1 it publishes the IOAccelerator service that IOGPU's
-     * discovery matches. Without either argument it returns before touching the
-     * registry, so the default boot is byte-for-byte the baseline one. */
-    if (tb710fu_gpu_start) {
-        tb710fu_gpu_start();
-    }
-
     /* Ethernet (en0): macOS IOTimeSyncFamily derives the TimeSync clock ID from an
      * IOEthernetInterface MAC; without en0, clocksyncd never publishes a clock and
      * WindowServer waits indefinitely on clocksyncd. Runs on its own worker thread. */
@@ -184,21 +110,8 @@ extern "C" void native_tb710fu_services_start(void)
         tb710fu_ethernet_probe();
     }
 
-    /* Peripheral drivers: each reads its own boot-arg and stays idle when unset. */
-    if (tb710fu_platform_services_start) {
-        tb710fu_platform_services_start();
-    }
     if (tb710fu_input_start) {
         tb710fu_input_start();
-    }
-    if (tb710fu_audio_start) {
-        tb710fu_audio_start();
-    }
-    if (tb710fu_wifi_probe) {
-        tb710fu_wifi_probe();
-    }
-    if (tb710fu_bluetooth_probe) {
-        tb710fu_bluetooth_probe();
     }
 
     /* Display bring-up used to run here unconditionally, about 1.5 s before the
