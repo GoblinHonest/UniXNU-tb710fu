@@ -21,7 +21,11 @@ FORBIDDEN_MARKERS = (
     b"tb710fu_live_log_",
     b"tb710fu_ramoops_",
     b"metal2vulkan",
-    b"AdrenoMetal",
+    b"tb710fu_gpu_",
+    b"Tb710fuGpu",
+    b"NativeBridgeMetalFrontend",
+    b"NativeAdrenoMetalDevice",
+    b"libvulkan_freedreno",
     b"TB710FU_BSD_TEXT",
 )
 
