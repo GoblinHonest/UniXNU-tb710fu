@@ -1170,6 +1170,9 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t de
 // Optional GPU/DPU weak_import hooks from NativeLegacyDisplay.cpp.
 // XNU static link requires definitions when Adreno/DPU providers are not linked;
 // returning false/0 cleanly keeps GopFramebuffer in GOP CPU-present scanout mode.
+// When XNU_TB710FU_A750=1 is enabled, NativeAdrenoPublish.cpp supplies the real
+// hardware fence and GPU trace symbols instead.
+#if !defined(XNU_TB710FU_A750) || !XNU_TB710FU_A750
 extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)
 {
     (void)submitted;
@@ -1197,3 +1200,4 @@ extern "C" void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint
     (void)values;
     (void)count;
 }
+#endif /* !XNU_TB710FU_A750 */

@@ -66,6 +66,10 @@ extern void tb710fu_ioreg_dump(const char *filter)
  * tb710fu_cdc_panic_loop() always has a live channel. */
 extern void native_tb710fu_gop_display_start(void)
     __attribute__((weak_import));
+extern void tb710fu_a750_start(void)
+    __attribute__((weak_import));
+extern void tb710fu_a750_report(void)
+    __attribute__((weak_import));
 extern volatile uint32_t armcpu_gic_ready;
 extern volatile uint64_t armcpu_timer_interrupts;
 extern kern_return_t armcpu_spi_attach(uint32_t intid, bool edge,
@@ -906,7 +910,9 @@ static void cdc_exec_pending_cmd(void)
         else cdc_log("TB710FU FRAME error reason=unavailable\n");
         return;
     } else if (cmd == 13u) {
-        cdc_log("TB710FU SHELL: gpu disabled in L1 minimal kernel\n");
+        cdc_log("TB710FU CDC: cmd=gpu\n");
+        if (tb710fu_a750_report) tb710fu_a750_report();
+        else cdc_log("TB710FU SHELL: gpu unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
@@ -1495,6 +1501,11 @@ static void cdc_display_thread(void *argument, wait_result_t wait_result)
             (void)assert_wait_deadline((event_t)&gDisplaySafeStart, THREAD_UNINT, gDisplaySafeStart);
             thread_block(THREAD_CONTINUE_NULL);
         }
+    }
+    if (tb710fu_a750_start) {
+        cdc_log("TB710FU CDC: invoking A750 GPU bring-up before GopDisplay\n");
+        tb710fu_a750_start();
+        cdc_log("TB710FU CDC: A750 GPU bring-up returned\n");
     }
     if (!native_tb710fu_gop_display_start) {
         cdc_log("TB710FU CDC: GopDisplay start is not linked\n");

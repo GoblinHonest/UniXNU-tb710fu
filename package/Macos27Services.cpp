@@ -20,6 +20,8 @@ extern "C" void native_tb710fu_gop_display_start(void);
  * that archive keeps the unconditional start below. */
 extern "C" int tb710fu_cdc_owns_display(void) __attribute__((weak_import));
 extern "C" int tb710fu_input_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_a750_prepare_firmware(void) __attribute__((weak_import));
+extern "C" void tb710fu_a750_start(void) __attribute__((weak_import));
 extern "C" volatile uint32_t native_aes_kat_status;
 extern "C" volatile uint32_t native_aes_registered;
 extern "C" volatile uint32_t native_aes_interface_status;
@@ -114,6 +116,14 @@ extern "C" void native_tb710fu_services_start(void)
         tb710fu_input_start();
     }
 
+    /* Extract and SHA-256 verify local A750 firmware from the NGPUADD2 RAM
+     * addon synchronously here in bsd_init(), BEFORE kern_exec.c calls
+     * native_gpu_addon_release() on first launchd execve. Hardware bring-up
+     * runs later in cdc_display_thread once COM5 is live and root has settled. */
+    if (tb710fu_a750_prepare_firmware) {
+        tb710fu_a750_prepare_firmware();
+    }
+
     /* Display bring-up used to run here unconditionally, about 1.5 s before the
      * CDC worker reached platform-up: native-source-storage defers that worker by
      * 1500 ms, and this function runs right after bsd_init's storage hook. A panic
@@ -123,6 +133,9 @@ extern "C" void native_tb710fu_services_start(void)
      * its own display thread only after the DWC3 poll loop answers EP0, which is
      * still far ahead of WindowServer. Nothing on a boot thread may start it. */
     if (tb710fu_cdc_owns_display == NULL || tb710fu_cdc_owns_display() == 0) {
+        if (tb710fu_a750_start) {
+            tb710fu_a750_start();
+        }
         native_tb710fu_gop_display_start();
     } else {
         printf("TB710FU Services: GopDisplay deferred to the CDC worker\n");

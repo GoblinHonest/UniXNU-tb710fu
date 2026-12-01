@@ -20,6 +20,7 @@ patch_series = [
   "device:patches/pre-os/series",
   "os:patches/xnu/series",
   "device:patches/xnu/core/series",
+  "device:patches/xnu/gpu-abi/series",
 ]
 archives = [
   "build-corecrypto-14.py",
@@ -30,6 +31,7 @@ archives = [
   "build-tb710fu-cdc-log.py",
   "build-tb710fu-macos27-services.py",
   "build-tb710fu-gop-display.py",
+  "build-tb710fu-a750.py",
   "build-tb710fu-input.py",
   "build-tb710fu-source-storage-archive.py",
 ]
