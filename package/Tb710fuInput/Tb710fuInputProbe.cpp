@@ -136,6 +136,9 @@ InputBuffers *gBuf = nullptr;
 
 bool gTouchVtableReady = false;
 bool gKeysVtableReady = false;
+bool gHidMetaAttempted = false;
+bool gTouchReportSent = false;
+bool gKeysReportSent = false;
 
 thread_t gTouchThread = nullptr;
 thread_t gKeysThread = nullptr;
@@ -206,11 +209,20 @@ bool is_kernel_pointer(const void *pointer)
 }
 
 IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out);
+const OSMetaClass *hid_get_meta_class(const void *self);
 
 /* Defined further down with the rest of the family plumbing; the runtime
  * metaclass needs both before then. */
 const OSMetaClass *find_meta_class(const char *name);
 bool ensure_hid_family(void);
+
+void install_hid_override(uint64_t *table, unsigned slot, void *function)
+{
+    void *raw = ptrauth_strip(function, ptrauth_key_function_pointer);
+    table[slot] = (uint64_t)(uintptr_t)ptrauth_sign_unauthenticated(
+        raw, ptrauth_key_function_pointer,
+        ptrauth_blend_discriminator(&table[slot], tb710fu_hid_slot_diversity[slot]));
+}
 
 bool adopt_vtable(::IOService *device, uint64_t *table, bool touch)
 {
@@ -237,17 +249,10 @@ bool adopt_vtable(::IOService *device, uint64_t *table, bool touch)
             ptrauth_blend_discriminator((void *)&table[index],
                                         tb710fu_hid_slot_diversity[index]));
     }
-    {
-        /* The family would otherwise dispatch into __cxa_pure_virtual: give
-         * newReportDescriptor an implementation that selects the descriptor
-         * by the device instance this probe started. */
-        const unsigned slot = TB710FU_HID_SLOT_NEW_REPORT_DESC;
-
-        table[slot] = (uint64_t)(uintptr_t)ptrauth_sign_unauthenticated(
-            (void *)&hid_new_report_descriptor, ptrauth_key_function_pointer,
-            ptrauth_blend_discriminator((void *)&table[slot],
-                                        tb710fu_hid_slot_diversity[slot]));
-    }
+    /* Expose the runtime metaclass and replace the family's pure virtual
+     * newReportDescriptor with the implementation for this probe. */
+    install_hid_override(table, TB710FU_HID_SLOT_GET_META_CLASS, (void *)&hid_get_meta_class);
+    install_hid_override(table, TB710FU_HID_SLOT_NEW_REPORT_DESC, (void *)&hid_new_report_descriptor);
     {
         void *vptr = ptrauth_sign_unauthenticated(
             (void *)table, ptrauth_key_cxx_vtable_pointer,
@@ -274,9 +279,10 @@ IOReturn submit_report(::IOService *device, uint64_t *table, IOBufferMemoryDescr
     if (!device || !table || !report || !bytes || length == 0u) return kIOReturnBadArgument;
     report->setLength(length);
     if (report->writeBytes(0, bytes, length) != length) return kIOReturnNoSpace;
-    function = ptrauth_auth_function((void *)(uintptr_t)table[slot], ptrauth_key_function_pointer,
-                                     ptrauth_blend_discriminator((void *)&table[slot],
-                                                                 tb710fu_hid_slot_diversity[slot]));
+    function = ptrauth_auth_and_resign(
+        (void *)(uintptr_t)table[slot], ptrauth_key_function_pointer,
+        ptrauth_blend_discriminator(&table[slot], tb710fu_hid_slot_diversity[slot]),
+        ptrauth_key_function_pointer, 0);
     if (!function) return kIOReturnNotPermitted;
     return ((HidReportFunction)function)(device, report, 0u /* kIOHIDReportTypeInput */, 0u);
 }
@@ -337,6 +343,11 @@ public:
 alignas(Tb710fuHidMetaClass) unsigned char gHidMetaStorage[sizeof(Tb710fuHidMetaClass)];
 const OSMetaClass *gHidMetaClass = nullptr;
 
+const OSMetaClass *hid_get_meta_class(const void *)
+{
+    return gHidMetaClass;
+}
+
 uintptr_t kernel_slide()
 {
     const uintptr_t metaAddr = (uintptr_t)find_meta_class("IOHIDDevice");
@@ -350,6 +361,8 @@ uintptr_t kernel_slide()
 const OSMetaClass *ensure_hid_metaclass()
 {
     if (gHidMetaClass) return gHidMetaClass;
+    if (gHidMetaAttempted) return nullptr;
+    gHidMetaAttempted = true;
 
     const OSMetaClass *super = find_meta_class("IOHIDDevice");
     if (!super) {
@@ -366,15 +379,21 @@ const OSMetaClass *ensure_hid_metaclass()
         return nullptr;
     }
     void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!modHandle) {
+        TB710FU_LOG("hid: preModLoad failed for runtime metaclass\n");
+        return nullptr;
+    }
     Tb710fuHidMetaClass *meta = new (gHidMetaStorage) Tb710fuHidMetaClass(
         "Tb710fuHidDevice", super, (unsigned int)sizeof(Tb710fuHidObj));
     const OSReturn status = OSMetaClass::postModLoad(modHandle);
-    gHidMetaClass = meta;
-    /* Logged, not gated: the object is still constructed against `meta`, and
-     * the class-size check above already proved the family matches. */
     TB710FU_LOG("hid: runtime metaclass=%p super=%p size=0x%x postModLoad=%x\n",
                 (const void *)meta, (const void *)super,
                 (unsigned)sizeof(Tb710fuHidObj), (unsigned)status);
+    if (status != kOSReturnSuccess) {
+        TB710FU_LOG("hid: runtime metaclass registration failed, refusing devices\n");
+        return nullptr;
+    }
+    gHidMetaClass = meta;
     return meta;
 }
 
@@ -614,10 +633,13 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
     length = tb710fu_hid_touch_report(contacts, (unsigned)(count > 0 ? count : 0), report,
                                       sizeof(report));
     if (length == 0u) return;
-    if (memcmp(report, gLastTouch, length) == 0) return;
-    memcpy(gLastTouch, report, length);
-    if (submit_report(gTouchDevice, gBuf->touchVtable, gTouchReport, report, length) != kIOReturnSuccess)
+    if (gTouchReportSent && memcmp(report, gLastTouch, length) == 0) return;
+    if (submit_report(gTouchDevice, gBuf->touchVtable, gTouchReport, report, length) != kIOReturnSuccess) {
         TB710FU_LOG("touch: report rejected\n");
+        return;
+    }
+    memcpy(gLastTouch, report, length);
+    gTouchReportSent = true;
 }
 
 void touch_loop(void)
@@ -722,6 +744,7 @@ void touch_start(void)
     tb710fu_tracker_init(&gTracker, (int32_t)TB710FU_HID_TOUCH_LOGICAL_X,
                          (int32_t)TB710FU_HID_TOUCH_LOGICAL_Y);
     memset(gLastTouch, 0, sizeof(gLastTouch));
+    gTouchReportSent = false;
     /* One empty report so the system knows the digitizer is live before the
      * first finger arrives. */
     touch_submit(nullptr, 0);
@@ -752,11 +775,14 @@ void keys_submit(unsigned keys)
 
     if (!gKeysReport || !gKeysVtableReady || !gKeysDevice) return;
     if (tb710fu_hid_key_report(keys, report, sizeof(report)) == 0u) return;
-    if (memcmp(report, gLastKeys, sizeof(gLastKeys)) == 0) return;
-    memcpy(gLastKeys, report, sizeof(gLastKeys));
+    if (gKeysReportSent && memcmp(report, gLastKeys, sizeof(gLastKeys)) == 0) return;
     if (submit_report(gKeysDevice, gBuf->keysVtable, gKeysReport, report, sizeof(report)) !=
-        kIOReturnSuccess)
+        kIOReturnSuccess) {
         TB710FU_LOG("keys: report rejected\n");
+        return;
+    }
+    memcpy(gLastKeys, report, sizeof(gLastKeys));
+    gKeysReportSent = true;
 }
 
 void keys_loop(void)
@@ -825,6 +851,7 @@ void keys_start(void)
     }
     tb710fu_key_filter_reset(&gKeyFilter);
     memset(gLastKeys, 0, sizeof(gLastKeys));
+    gKeysReportSent = false;
 
     if (kernel_thread_start(keys_thread_entry, nullptr, &gKeysThread) != KERN_SUCCESS) {
         TB710FU_LOG("keys: poll thread did not start\n");
@@ -886,6 +913,7 @@ extern "C" int tb710fu_input_start(void)
          * subsystem still needs an explicit switch. */
         int touch = 0;
         int keys = 0;
+        int value = 0;
 
         if (PE_parse_boot_argn("tb710fu-touch", &touch, sizeof(touch)) && touch >= 0 &&
             touch <= (int)TB710FU_TOUCH_FULL)
@@ -893,6 +921,17 @@ extern "C" int tb710fu_input_start(void)
         if (PE_parse_boot_argn("tb710fu-keys", &keys, sizeof(keys)) && keys >= 0 &&
             keys <= (int)TB710FU_KEYS_ON)
             gOptions.keys_stage = keys;
+        if (PE_parse_boot_argn("tb710fu-touch-fuse", &value, sizeof(value)) &&
+            (value == 0 || value == 1))
+            gOptions.fuse_probe = value;
+        if (PE_parse_boot_argn("tb710fu-touch-irq", &value, sizeof(value)) &&
+            (value == 0 || value == 1))
+            gOptions.use_irq = value;
+        if (PE_parse_boot_argn("tb710fu-input-verbose", &value, sizeof(value)) &&
+            (value == 0 || value == 1))
+            gOptions.verbose = value;
+        if (PE_parse_boot_argn("tb710fu-input-frames", &value, sizeof(value)) && value >= 0)
+            gOptions.frame_limit = value > 100000 ? 100000 : value;
     }
 
     TB710FU_LOG("options touch=%d keys=%d fuse=%d irq=%d verbose=%d frames=%d\n",

@@ -34,28 +34,14 @@
 
 void tb710fu_cdc_start(void);
 extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
-extern void tb710fu_live_log_boot_mark(unsigned lane, const char *stage)
-    __attribute__((weak_import));
-/* A boot mark only paints the lane strip; it never builds a frame. CDC text
- * therefore stayed outside every QR frame, since frames are only rebuilt by a
- * checkpoint publish. The text checkpoint paints the captured tail, which is
- * where the CDC transcript lives once BSD has flooded the console. */
-extern void tb710fu_live_log_checkpoint_text(const char *stage)
-    __attribute__((weak_import));
-extern void tb710fu_live_log_putc(char byte)
-    __attribute__((weak_import));
-/* Optional: only the LiveLog archive provides this, and CDC must still link and
- * run when that archive is not linked in. The length is unsigned long rather
- * than size_t so the declaration also matches the osfmk header, which does not
- * include the C library type. */
-extern void tb710fu_live_log_cdc_bytes(const char *bytes, unsigned long length)
-    __attribute__((weak_import));
 extern void tb710fu_dump_procs(void)
     __attribute__((weak_import));
 /* IOKit side: the GopDisplay archive owns the framebuffer counters. Weak, so a
  * kernel without that archive still answers "disp unavailable" and keeps the
  * port alive. */
 extern void tb710fu_gop_display_report(void)
+    __attribute__((weak_import));
+extern void tb710fu_gop_frame_command(const char *arg, void (*emit)(const char *, size_t))
     __attribute__((weak_import));
 /* Interactive shell verbs. They live in BootWatchdogPolicy.c, which is built
  * from a kern_exec.o.json record (BSD KPI, no IOKit). Keeping them weak means
@@ -102,7 +88,7 @@ static char gRxLine[192];
 static char gRxArg[160];
 static unsigned gRxLen;
 /* Pending verb: 1=edl, 2=reboot, 3=bootloader, 4=recovery, 5=ps,
- * 6=help, 7=ls, 8=cat, 9=stat, 10=ioreg. */
+ * 6=help, 7=ls, 8=cat, 9=stat, 10=ioreg, 11=disp, 12=frame, 13=gpu. */
 static unsigned gPendingCmd;
 
 static const char *gStage;
@@ -132,23 +118,17 @@ static struct {
 
 static void cdc_checkpoint(const char *label)
 {
-    if (tb710fu_live_log_boot_mark) tb710fu_live_log_boot_mark(1, label);
-    // Marks move the bottom lane, not the frame; without this publish the CDC
-    // transcript never reaches a QR frame at all.
-    if (tb710fu_live_log_checkpoint_text)
-        tb710fu_live_log_checkpoint_text(label);
+    (void)label;
 }
 
-// Lane-only mark for steps that may never return: a register access that
-// wedges the bus cannot publish a frame, but it can still leave its tag on
-// the bottom band, which is what the next boot is read from.
 static void cdc_lane_op(void *context, const char *label)
 {
     (void)context;
-    if (tb710fu_live_log_boot_mark) tb710fu_live_log_boot_mark(1, label);
+    (void)label;
 }
 
-/* CDC can carry its own diagnostics even if the ordinary console is blocked. */static void cdc_log(const char *format, ...) __printflike(1, 2);
+/* CDC can carry its own diagnostics even if the ordinary console is blocked. */
+static void cdc_log(const char *format, ...) __printflike(1, 2);
 static void cdc_log(const char *format, ...)
 {
     char text[192];
@@ -159,14 +139,6 @@ static void cdc_log(const char *format, ...)
     if (length <= 0) return;
     size_t count = (size_t)length < sizeof(text) ? (size_t)length : sizeof(text) - 1u;
     tb710fu_cdc_log_tap_append(text, count);
-    if (tb710fu_live_log_putc) {
-        for (size_t i = 0; i < count; ++i) tb710fu_live_log_putc(text[i]);
-    }
-    // The tap above is readable only by the CDC channel, so it cannot report the
-    // failure that keeps that channel down. Mirror the same line into the ring
-    // the QR frames are built from; the ordinary console scrolls far too fast
-    // to be read by eye during a CDC start.
-    if (tb710fu_live_log_cdc_bytes) tb710fu_live_log_cdc_bytes(text, count);
 }
 
 static void cdc_mark(const char *stage)
@@ -680,6 +652,8 @@ static void cdc_commit_log(void *context, uint64_t end)
  *                 + PSCI SYSTEM_RESET
  *   ps         -> dump active BSD processes (pid 1..256) to console/COM5
  *   disp       -> GopDisplay clients/frames/transfers/vsync/swap counters
+ *   frame      -> arm or read a pair of GOP diagnostic thumbnails
+ *   gpu        -> sample GPU queue and completion progress from memory
  *   help       -> list the verbs below
  *   ls <path>  -> VFS readdir of a mounted APFS/devfs volume
  *   cat <path> -> up to 4096 bytes of a regular file
@@ -704,7 +678,7 @@ static unsigned cdc_verb(const char *verb)
 {
     static const char *const names[] = {
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
-        "help", "ls", "cat", "stat", "ioreg", "disp"
+        "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -885,6 +859,8 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   ioreg <text>    IORegistry services matching text\n");
     cdc_log("TB710FU SHELL:   ps              dump BSD processes\n");
     cdc_log("TB710FU SHELL:   disp            GopDisplay clients/frames/swap summary\n");
+    cdc_log("TB710FU SHELL:   frame           GOP capture: arm, status, read <id> <src|dst> <row>\n");
+    cdc_log("TB710FU SHELL:   gpu             GPU submission and completion counters\n");
     cdc_log("TB710FU SHELL:   edl             3 s hands-free EDL reset\n");
     cdc_log("TB710FU SHELL:   reboot          PSCI SYSTEM_RESET\n");
     cdc_log("TB710FU SHELL:   bootloader      reboot into the bootloader\n");
@@ -924,6 +900,13 @@ static void cdc_exec_pending_cmd(void)
         cdc_log("TB710FU CDC: cmd=disp\n");
         if (tb710fu_gop_display_report) tb710fu_gop_display_report();
         else cdc_log("TB710FU SHELL: disp unavailable\n");
+        return;
+    } else if (cmd == 12u) {
+        if (tb710fu_gop_frame_command) tb710fu_gop_frame_command(gRxArg, tb710fu_cdc_log_tap_append);
+        else cdc_log("TB710FU FRAME error reason=unavailable\n");
+        return;
+    } else if (cmd == 13u) {
+        cdc_log("TB710FU SHELL: gpu disabled in L1 minimal kernel\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
@@ -1486,7 +1469,7 @@ static unsigned gDisplayThreadStarted;
  * mount and launchd's dyld shared-cache pager window left IOSurfaceRoot=0 and
  * perturbed early launchd (intermittent stall/reboot right after "ASP: AMFI
  * pointer initialized"); every successful boot started the display late.
- * The display thread therefore also waits for this deadline (default 10 s
+ * The display thread therefore also waits for this deadline (default 60 s
  * after CDC start, tb710fu-gop-settle=<ms> overrides) before calling
  * native_tb710fu_gop_display_start(). 0 means "not armed yet". */
 static uint64_t gDisplaySafeStart;
@@ -1614,15 +1597,6 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
 {
     (void)argument;
     (void)wait_result;
-    /* Entry marker before anything that can take a lock or a guard. The adapter
-     * putc is capture-only and returns on contention, so these bytes prove the
-     * new thread was scheduled and reached user code. A missing marker means the
-     * thread never ran, which is a scheduler/interrupt problem, not a CDC one. */
-    if (tb710fu_live_log_putc) {
-        const char entry[] = "\nCDC-ENTRY\n";
-        for (size_t index = 0; index < sizeof(entry) - 1u; ++index)
-            tb710fu_live_log_putc(entry[index]);
-    }
     uint64_t timer_ctl;
     __asm__ volatile("mrs %0, cntv_ctl_el0" : "=r"(timer_ctl));
     cdc_log("TB710FU CDC: worker gic=%u timer=%llu cntv_ctl=%llx irq=%u\n",
@@ -1842,8 +1816,13 @@ void tb710fu_cdc_start(void)
      * before the worker exists, so even an instant host drain (or the
      * platform-failed path) cannot start GopDisplay before root mount and
      * launchd's dyld shared-cache pager window (see gDisplaySafeStart).
-     * tb710fu-gop-settle=<ms> overrides the 10 s default for debugging. */
-    uint32_t settle_ms = 10000u;
+     * pl134: the 10 s default was measured too short on this board. Six boots
+     * with tb710fu-gop-settle=10000 stalled inside launchd (procs=1, transfers
+     * =0, no "dyld cache mapped system-wide"), while the same images with
+     * =60000 reached WindowServer in 50 s, 91 s and 127 s. The pager window is
+     * simply longer than ten seconds here, so the default moves to 60 s;
+     * tb710fu-gop-settle=<ms> still overrides it either way. */
+    uint32_t settle_ms = 60000u;
     PE_parse_boot_argn("tb710fu-gop-settle", &settle_ms, sizeof(settle_ms));
     clock_interval_to_deadline(settle_ms, NSEC_PER_MSEC, &gDisplaySafeStart);
     thread_t worker = THREAD_NULL;

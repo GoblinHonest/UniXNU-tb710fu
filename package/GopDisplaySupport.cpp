@@ -63,6 +63,144 @@ bool gFrameLogged;
 bool gRetireLogged;
 uint32_t gSwapStagesSeen;
 
+/* Relative positions in thousandths of the active image. Keep samples outside
+ * the password field and report counts, never pixel values or addresses. */
+struct PixelSampleRegion {
+    const char *name;
+    uint16_t left, right, top, bottom;
+};
+constexpr PixelSampleRegion kPixelSampleRegions[] = {
+    {"upper-center", 420, 580, 70, 280},
+    {"menu-right", 850, 985, 4, 19},
+    {"center", 400, 600, 325, 420},
+    {"background", 50, 180, 320, 820},
+};
+constexpr unsigned kPixelSampleGrid = 4;
+constexpr unsigned kPixelSamplesPerRegion = kPixelSampleGrid * kPixelSampleGrid;
+constexpr unsigned kPixelSampleRegionCount = sizeof(kPixelSampleRegions) / sizeof(*kPixelSampleRegions);
+constexpr unsigned kPixelSampleCount = kPixelSampleRegionCount * kPixelSamplesPerRegion;
+struct PixelSampleCounts {
+    unsigned sourceBlack, scanoutBlack, sourceGreen, scanoutGreen;
+    unsigned sourceChanged, scanoutMismatch;
+};
+struct PixelSampleResult {
+    uint64_t frame, timeUs, sourceStride, sourceOffset, scanoutStride;
+    uint32_t format, width, height;
+    PixelSampleCounts counts[kPixelSampleRegionCount];
+};
+uint32_t gPixelSampleEnabled;
+uint64_t gPixelSampleFrame;
+uint32_t gPixelSampleLocked;
+PixelSampleResult gPixelSampleResult;
+uint64_t gPixelSampleReports;
+uint64_t gPixelSampleChangedFrames;
+uint64_t gPixelSampleMismatchFrames;
+
+bool pixelSampleLayout(const volatile void *address, uint64_t length, uint64_t stride,
+                       uint32_t width, uint32_t height)
+{
+    const uint64_t rowBytes = uint64_t(width) * sizeof(uint32_t);
+    return address && width && height && rowBytes <= length && rowBytes <= stride &&
+           height - 1 <= (length - rowBytes) / stride && length <= UINTPTR_MAX - uintptr_t(address);
+}
+
+void pixelSamplePoint(unsigned region, unsigned point, uint32_t width, uint32_t height,
+                      uint64_t &x, uint64_t &y)
+{
+    const auto &r = kPixelSampleRegions[region];
+    const unsigned column = point % kPixelSampleGrid;
+    const unsigned row = point / kPixelSampleGrid;
+    x = uint64_t(width) * (r.left + (r.right - r.left) * column / (kPixelSampleGrid - 1)) / 1000;
+    y = uint64_t(height) * (r.top + (r.bottom - r.top) * row / (kPixelSampleGrid - 1)) / 1000;
+}
+
+bool pixelSampleBlack(uint32_t pixel)
+{
+    return (pixel & 0x00f8f8f8u) == 0;
+}
+
+bool pixelSampleGreen(uint32_t pixel)
+{
+    const unsigned red = (pixel >> 16) & 0xff;
+    const unsigned green = (pixel >> 8) & 0xff;
+    const unsigned blue = pixel & 0xff;
+    return green >= 32 && green > red + 16 && green > blue + 16;
+}
+
+bool lockPixelSampleResult()
+{
+    return !__atomic_exchange_n(&gPixelSampleLocked, 1, __ATOMIC_ACQUIRE);
+}
+
+void unlockPixelSampleResult()
+{
+    __atomic_store_n(&gPixelSampleLocked, 0, __ATOMIC_RELEASE);
+}
+
+constexpr unsigned kFrameWidth = 120;
+constexpr unsigned kFrameHeight = 75;
+enum FrameState : uint32_t { kFrameIdle, kFrameArmed, kFrameCapturing, kFrameReady };
+uint32_t gFrameState;
+uint32_t gFrameCommandLock;
+struct FrameCapture {
+    uint64_t timeUs;
+    uint32_t id, format, width, height;
+    uint16_t source[kFrameHeight][kFrameWidth];
+    uint16_t scanout[kFrameHeight][kFrameWidth];
+};
+// Owned by the kernel-lifetime GOP service, allocated only by the first arm.
+FrameCapture *gFrameCapture;
+
+bool frameCaptureRequested()
+{
+    uint32_t requested = 0;
+    return PE_parse_boot_argn("tb710fu-gop-frame", &requested, sizeof(requested)) && requested == 1;
+}
+
+template <typename ReadPixel>
+void frameThumbnail(uint16_t (&image)[kFrameHeight][kFrameWidth], uint32_t width, uint32_t height,
+                    uint64_t stride, ReadPixel readPixel)
+{
+    for (unsigned y = 0; y < kFrameHeight; ++y) {
+        const uint64_t rowOffset = ((2u * y + 1u) * uint64_t(height) / (2u * kFrameHeight)) * stride;
+        for (unsigned x = 0; x < kFrameWidth; ++x) {
+            const uint64_t offset = rowOffset + ((2u * x + 1u) * uint64_t(width) / (2u * kFrameWidth)) * 4u;
+            const uint32_t pixel = readPixel(offset);
+            image[y][x] = uint16_t(((pixel >> 8) & 0xf800u) | ((pixel >> 5) & 0x07e0u) | ((pixel >> 3) & 0x001fu));
+        }
+    }
+}
+
+bool frameReadNumber(const char *&arg, uint32_t &value)
+{
+    if (*arg < '0' || *arg > '9') return false;
+    value = 0;
+    do {
+        const uint32_t digit = *arg++ - '0';
+        if (value > (UINT32_MAX - digit) / 10u) return false;
+        value = value * 10u + digit;
+    } while (*arg >= '0' && *arg <= '9');
+    return true;
+}
+
+bool frameReadArgs(const char *arg, uint32_t &id, bool &scanout, uint32_t &row)
+{
+    if (strncmp(arg, "read ", 5) != 0) return false;
+    arg += 5;
+    if (!frameReadNumber(arg, id) || *arg++ != ' ') return false;
+    scanout = strncmp(arg, "dst ", 4) == 0;
+    if (!scanout && strncmp(arg, "src ", 4) != 0) return false;
+    arg += 4;
+    return frameReadNumber(arg, row) && *arg == '\0' && row < kFrameHeight;
+}
+
+void frameCommandError(void (*emit)(const char *, size_t), const char *reason)
+{
+    char line[80];
+    const int bytes = snprintf(line, sizeof(line), "TB710FU FRAME error reason=%s\n", reason);
+    if (bytes > 0 && size_t(bytes) < sizeof(line)) emit(line, size_t(bytes));
+}
+
 /* The swap lifecycle counters live in the generated NativeLegacyDisplay
  * translation unit (extern "C" globals, so the same link unit resolves them):
  *   native_legacy_swapstat[0..15]  validated, kicks, in-flight, not-ready,
@@ -366,6 +504,21 @@ extern "C" uint64_t native_legacy_surface_stride(OSObject *surface)
     return stride;
 }
 
+extern "C" uint64_t native_legacy_surface_base_offset(OSObject *surface)
+{
+    const uint32_t planeCount = (uint32_t)surfaceField(
+        surface, TB710FU_GOP_SURFACE_PLANES, TB710FU_GOP_SURFACE_PLANES_WIDTH);
+
+    if (!surface || planeCount == 0u) return 0;
+    const uintptr_t planes = surfaceField(surface, 0x180u, 8u);
+    const uint32_t allocCount = (uint32_t)surfaceField(surface, 0x188u, 4u);
+    if (!planes || (planes >> 48) != 0xffffull || allocCount == 0u) return UINT64_MAX;
+
+    uint64_t baseOffset = 0;
+    memcpy(&baseOffset, (const unsigned char *)planes + 0x10u, sizeof(baseOffset));
+    return baseOffset;
+}
+
 extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface)
 {
     IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
@@ -388,6 +541,9 @@ extern "C" bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryM
     if (!display || !mapping || !width || !height) {
         return false;
     }
+    uint32_t sample = 0;
+    PE_parse_boot_argn("tb710fu-gop-sample", &sample, sizeof(sample));
+    __atomic_store_n(&gPixelSampleEnabled, sample == 1, __ATOMIC_RELAXED);
     return mapping->getVirtualAddress() != 0 && mapping->getLength() != 0;
 }
 
@@ -538,6 +694,183 @@ extern "C" void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t byte
     (void)bytes;
 }
 
+extern "C" uint64_t native_legacy_gop_sample_begin(uint32_t *before, unsigned capacity,
+    const void *source, uint64_t sourceBytes, uint64_t sourceStride,
+    const volatile void *scanout, uint64_t scanoutBytes, uint64_t scanoutStride,
+    uint32_t width, uint32_t height)
+{
+    if (!__atomic_load_n(&gPixelSampleEnabled, __ATOMIC_RELAXED)) return 0;
+    const uint64_t frame = __atomic_add_fetch(&gPixelSampleFrame, 1, __ATOMIC_RELAXED);
+    if (frame > 4 && frame % 16) return 0;
+    if (!before || capacity < kPixelSampleCount || ((uintptr_t(scanout) | scanoutStride) & 3) != 0 ||
+        !pixelSampleLayout(source, sourceBytes, sourceStride, width, height) ||
+        !pixelSampleLayout(scanout, scanoutBytes, scanoutStride, width, height)) return 0;
+
+    const auto *sourceBytesAt = static_cast<const uint8_t *>(source);
+    for (unsigned region = 0; region < kPixelSampleRegionCount; ++region) {
+        for (unsigned point = 0; point < kPixelSamplesPerRegion; ++point) {
+            uint64_t x, y;
+            pixelSamplePoint(region, point, width, height, x, y);
+            memcpy(&before[region * kPixelSamplesPerRegion + point],
+                   sourceBytesAt + y * sourceStride + x * sizeof(uint32_t), sizeof(uint32_t));
+        }
+    }
+    return frame;
+}
+
+// Called after the scanout store barrier, before the swap retires and while both maps are live.
+extern "C" void native_legacy_gop_sample_end(uint64_t frame, uint64_t timeUs, const uint32_t *before,
+    const void *source, uint64_t sourceStride, uint64_t sourceOffset, uint32_t format,
+    const volatile void *scanout, uint64_t scanoutStride, uint32_t width, uint32_t height)
+{
+    const auto *sourceBytesAt = static_cast<const uint8_t *>(source);
+    const auto *scanoutBytesAt = static_cast<const volatile uint8_t *>(scanout);
+    PixelSampleResult result = {frame, timeUs, sourceStride, sourceOffset, scanoutStride, format, width, height, {}};
+    bool sourceChanged = false, scanoutMismatch = false;
+    for (unsigned region = 0; region < kPixelSampleRegionCount; ++region) {
+        auto &counts = result.counts[region];
+        for (unsigned point = 0; point < kPixelSamplesPerRegion; ++point) {
+            uint64_t x, y;
+            pixelSamplePoint(region, point, width, height, x, y);
+            const uint32_t first = before[region * kPixelSamplesPerRegion + point];
+            uint32_t after;
+            const uint64_t column = x * sizeof(uint32_t);
+            memcpy(&after, sourceBytesAt + y * sourceStride + column, sizeof(after));
+            const auto *target = reinterpret_cast<const volatile uint32_t *>(scanoutBytesAt + y * scanoutStride + column);
+            const uint32_t scanned = *target;
+            counts.sourceBlack += pixelSampleBlack(first);
+            counts.scanoutBlack += pixelSampleBlack(scanned);
+            counts.sourceGreen += pixelSampleGreen(first);
+            counts.scanoutGreen += pixelSampleGreen(scanned);
+            counts.sourceChanged += first != after;
+            counts.scanoutMismatch += first == after && first != scanned;
+        }
+        sourceChanged |= counts.sourceChanged != 0;
+        scanoutMismatch |= counts.scanoutMismatch != 0;
+    }
+    if (!lockPixelSampleResult()) return;
+    gPixelSampleResult = result;
+    ++gPixelSampleReports;
+    gPixelSampleChangedFrames += sourceChanged;
+    gPixelSampleMismatchFrames += scanoutMismatch;
+    unlockPixelSampleResult();
+}
+
+extern "C" bool native_legacy_gop_frame_begin(const void *source, uint64_t sourceBytes, uint64_t sourceStride,
+    const volatile void *scanout, uint64_t scanoutBytes, uint64_t scanoutStride, uint32_t width, uint32_t height)
+{
+    if (__atomic_load_n(&gFrameState, __ATOMIC_RELAXED) != kFrameArmed ||
+        ((uintptr_t(scanout) | scanoutStride) & 3) != 0 ||
+        !pixelSampleLayout(source, sourceBytes, sourceStride, width, height) ||
+        !pixelSampleLayout(scanout, scanoutBytes, scanoutStride, width, height)) return false;
+
+    uint32_t expected = kFrameArmed;
+    if (!__atomic_compare_exchange_n(&gFrameState, &expected, kFrameCapturing, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return false;
+    const auto *bytes = static_cast<const uint8_t *>(source);
+    frameThumbnail(gFrameCapture->source, width, height, sourceStride, [bytes](uint64_t offset) {
+        uint32_t pixel;
+        memcpy(&pixel, bytes + offset, sizeof(pixel));
+        return pixel;
+    });
+    return true;
+}
+
+// The CPU copy's error path leaves the explicit request armed for a later swap.
+extern "C" void native_legacy_gop_frame_abort(void)
+{
+    __atomic_store_n(&gFrameState, kFrameArmed, __ATOMIC_RELEASE);
+}
+
+// Called after the scanout store barrier with the same validated mapping and geometry.
+extern "C" void native_legacy_gop_frame_end(uint64_t timeUs, uint32_t format,
+    const volatile void *scanout, uint64_t scanoutStride, uint32_t width, uint32_t height)
+{
+    const auto *bytes = static_cast<const volatile uint8_t *>(scanout);
+    frameThumbnail(gFrameCapture->scanout, width, height, scanoutStride, [bytes](uint64_t offset) {
+        return *reinterpret_cast<const volatile uint32_t *>(bytes + offset);
+    });
+    gFrameCapture->timeUs = timeUs;
+    gFrameCapture->format = format;
+    gFrameCapture->width = width;
+    gFrameCapture->height = height;
+    __atomic_store_n(&gFrameState, kFrameReady, __ATOMIC_RELEASE);
+}
+
+extern "C" void tb710fu_gop_frame_command(const char *arg, void (*emit)(const char *, size_t))
+{
+    if (!emit) return;
+    if (!arg) arg = "";
+    const bool arm = strcmp(arg, "arm") == 0;
+    const bool status = *arg == '\0' || strcmp(arg, "status") == 0;
+    uint32_t id = 0, row = 0;
+    bool scanout = false;
+    if (!arm && !status && !frameReadArgs(arg, id, scanout, row)) {
+        frameCommandError(emit, "syntax");
+        return;
+    }
+    const bool enabled = frameCaptureRequested();
+    if (!enabled && !arm && !status) {
+        frameCommandError(emit, "disabled");
+        return;
+    }
+    // Capture writes without this lock. The display publishes immutable buffers
+    // only when it sets Ready, and only the command path can rearm Ready.
+    if (__atomic_exchange_n(&gFrameCommandLock, 1, __ATOMIC_ACQUIRE)) {
+        frameCommandError(emit, "busy");
+        return;
+    }
+    uint32_t state = __atomic_load_n(&gFrameState, __ATOMIC_ACQUIRE);
+    char line[4 * kFrameWidth + 80];
+    int bytes = 0;
+    if (arm || status) {
+        if (arm && enabled && (state == kFrameIdle || state == kFrameReady)) {
+            if (!gFrameCapture) gFrameCapture = static_cast<FrameCapture *>(IOMallocZeroData(sizeof(FrameCapture)));
+            if (!gFrameCapture) {
+                __atomic_store_n(&gFrameCommandLock, 0, __ATOMIC_RELEASE);
+                frameCommandError(emit, "no-memory");
+                return;
+            }
+            if (++gFrameCapture->id == 0) ++gFrameCapture->id;
+            state = kFrameArmed;
+            __atomic_store_n(&gFrameState, state, __ATOMIC_RELEASE);
+        }
+        const char *name = !enabled ? "disabled" : state == kFrameIdle ? "idle" :
+                           state == kFrameArmed ? "armed" : state == kFrameCapturing ? "capturing" : "ready";
+        id = enabled && gFrameCapture ? gFrameCapture->id : 0;
+        if (state == kFrameReady && enabled) {
+            bytes = snprintf(line, sizeof(line), "TB710FU FRAME status state=%s id=%u w=%u h=%u "
+                             "us=%llu format=%08x source_w=%u source_h=%u\n", name, id, kFrameWidth, kFrameHeight,
+                             (unsigned long long)gFrameCapture->timeUs, gFrameCapture->format,
+                             gFrameCapture->width, gFrameCapture->height);
+        } else {
+            bytes = snprintf(line, sizeof(line), "TB710FU FRAME status state=%s id=%u w=%u h=%u\n",
+                             name, id, kFrameWidth, kFrameHeight);
+        }
+    } else if (state != kFrameReady || id != gFrameCapture->id) {
+        __atomic_store_n(&gFrameCommandLock, 0, __ATOMIC_RELEASE);
+        frameCommandError(emit, state != kFrameReady ? "not-ready" : "wrong-id");
+        return;
+    } else {
+        bytes = snprintf(line, sizeof(line), "TB710FU FRAME row id=%u side=%s y=%u data=", id, scanout ? "dst" : "src", row);
+        if (bytes > 0 && size_t(bytes) + kFrameWidth * 4 < sizeof(line)) {
+            const auto &pixels = scanout ? gFrameCapture->scanout[row] : gFrameCapture->source[row];
+            constexpr char hex[] = "0123456789abcdef";
+            for (const uint16_t pixel : pixels) {
+                line[bytes++] = hex[(pixel >> 12) & 15];
+                line[bytes++] = hex[(pixel >> 8) & 15];
+                line[bytes++] = hex[(pixel >> 4) & 15];
+                line[bytes++] = hex[pixel & 15];
+            }
+            line[bytes++] = '\n';
+        } else {
+            bytes = 0;
+        }
+    }
+    __atomic_store_n(&gFrameCommandLock, 0, __ATOMIC_RELEASE);
+    if (bytes > 0 && size_t(bytes) < sizeof(line)) emit(line, size_t(bytes));
+}
+
 extern "C" void native_legacy_retirement_observed(IOService *display)
 {
     gRetirements = gRetirements + 1;
@@ -585,6 +918,25 @@ extern "C" void tb710fu_gop_display_report(void)
            native_legacy_direct[9], native_legacy_direct[5], native_legacy_direct[11],
            native_legacy_direct[12], native_legacy_direct[13],
            native_legacy_surfaces[0], native_legacy_surfaces[1]);
+
+    if (!__atomic_load_n(&gPixelSampleEnabled, __ATOMIC_RELAXED) || !lockPixelSampleResult()) return;
+    const auto sample = gPixelSampleResult;
+    const uint64_t reports = gPixelSampleReports;
+    const uint64_t sourceChanged = gPixelSampleChangedFrames;
+    const uint64_t scanoutMismatch = gPixelSampleMismatchFrames;
+    unlockPixelSampleResult();
+    printf("TB710FU GopDisplay: sample reports=%llu changed_frames=%llu mismatch_frames=%llu "
+           "cpu_frame=%llu us=%llu %ux%u format=%08x source_stride=%llu source_offset=%llu scanout_stride=%llu\n",
+           (unsigned long long)reports, (unsigned long long)sourceChanged, (unsigned long long)scanoutMismatch,
+           (unsigned long long)sample.frame, (unsigned long long)sample.timeUs, sample.width, sample.height, sample.format,
+           (unsigned long long)sample.sourceStride, (unsigned long long)sample.sourceOffset, (unsigned long long)sample.scanoutStride);
+    if (!reports) return;
+    for (unsigned region = 0; region < kPixelSampleRegionCount; ++region) {
+        const auto &counts = sample.counts[region];
+        printf("TB710FU GopDisplay: sample %s points=%u black_src/dst=%u/%u green_src/dst=%u/%u changed=%u mismatch=%u\n",
+               kPixelSampleRegions[region].name, kPixelSamplesPerRegion, counts.sourceBlack, counts.scanoutBlack,
+               counts.sourceGreen, counts.scanoutGreen, counts.sourceChanged, counts.scanoutMismatch);
+    }
 }
 
 extern "C" bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,

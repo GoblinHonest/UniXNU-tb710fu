@@ -300,6 +300,11 @@ public:
 
 def transform_display(source):
     text = source.read_text()
+    request_include = '#include "NativeLegacyRequest.h"\n'
+    if text.count(request_include) != 1:
+        raise SystemExit('NativeLegacyDisplay.cpp request include changed')
+    text = text.replace(request_include,
+                        request_include + '#include "GopDisplayLayout.h"\n', 1)
     macro = 'OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)'
     if text.count(macro) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp metaclass macro changed')
@@ -496,6 +501,230 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         if text.count(before) != 1:
             raise SystemExit('NativeLegacyDisplay.cpp start patch anchor changed: ' + before.split('\n')[0])
         text = text.replace(before, after, 1)
+
+    layout_patches = (
+        ('extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n',
+         'extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n'
+         'extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);\n'),
+        ('        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
+         '        uint64_t allocation=native_legacy_surface_allocation(surface);\n',
+         '        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
+         '        uint64_t sourceBaseOffset=native_legacy_surface_base_offset(surface);\n'
+         '        uint64_t allocation=native_legacy_surface_allocation(surface);\n'),
+        ('        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||\n',
+         '        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||\n'
+         '           !tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,height,memory->getLength(),nullptr,nullptr) ||\n'),
+        ('                const uint64_t offset=(uint64_t)(height/2)*sourceStride+(uint64_t)(width/2)*8;\n',
+         '                const uint64_t offset=(uint64_t)(height/2)*sourceStride+(uint64_t)(width/2)*8;\n'),
+        ('                if(descriptor && offset+8<=descriptor->getLength() && descriptor->readBytes(offset,pixel,8)==8) {\n',
+         '                if(descriptor && sourceBaseOffset<=descriptor->getLength() && offset+8<=descriptor->getLength()-sourceBaseOffset &&\n'
+         '                   descriptor->readBytes(sourceBaseOffset+offset,pixel,8)==8) {\n'),
+        ('            if(slot>=0) {\n'
+         '                native_legacy_swap_stage(1);\n'
+         '                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;\n',
+         '            uint32_t planeIova=0;\n'
+         '            if(slot>=0 && tb710fu_gop_plane_iova(directSlots[slot].iova,sourceBaseOffset,memory->getLength(),&planeIova)) {\n'
+         '                native_legacy_swap_stage(1);\n'
+         '                flip(planeIova,uint32_t(sourceStride));directBoot=false;\n'),
+        ('        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
+         '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
+         '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
+         '        }\n'
+         '        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);\n',
+         '        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
+         '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
+         '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
+         '        }\n'
+         '        uint64_t sourceOffset=0,sourceBytes=0;\n'
+         '        const uintptr_t sourceAddress=(uintptr_t)source->getVirtualAddress();\n'
+         '        if(!tb710fu_gop_plane_span(sourceBaseOffset,sourceStride,height,source->getLength(),&sourceOffset,&sourceBytes) ||\n'
+         '           sourceOffset>UINTPTR_MAX-sourceAddress) {\n'
+         '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '        }\n'
+         '        const void *sourcePixels=(const void *)(sourceAddress+sourceOffset);\n'
+         '        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);\n'),
+        ('                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {\n',
+         '                sourcePixels,sourceBytes,sourceStride,width,height)) {\n'),
+        ('                    bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+         '                    source->getLength(),sourceStride,width,height,shadow,shadowValid);\n',
+         '                    bootMapping->getLength(),video.v_rowBytes,sourcePixels,\n'
+         '                    sourceBytes,sourceStride,width,height,shadow,shadowValid);\n'),
+        ('                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),\n'
+         '                source->getLength(),sourceStride,width,height)) {\n',
+         '                bootMapping->getLength(),video.v_rowBytes,sourcePixels,\n'
+         '                sourceBytes,sourceStride,width,height)) {\n'),
+        ('        if(!source || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width || video.v_height!=height)return;\n'
+         '        uint8_t *out=reinterpret_cast<uint8_t *>(bootMapping->getVirtualAddress());\n'
+         '        for(uint32_t y=0;y<height && uint64_t(y+1)*video.v_rowBytes<=bootMapping->getLength();++y)\n'
+         '            if(source->readBytes(uint64_t(y)*shownStride,out+uint64_t(y)*video.v_rowBytes,uint64_t(width)*4)!=uint64_t(width)*4)return;\n',
+         '        uint64_t sourceOffset=0,sourceBytes=0;\n'
+         '        const uint64_t baseOffset=native_legacy_surface_base_offset(directSlots[shownSlot].surface);\n'
+         '        if(!source || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width || video.v_height!=height ||\n'
+         '           !tb710fu_gop_plane_span(baseOffset,shownStride,height,source->getLength(),&sourceOffset,&sourceBytes))return;\n'
+         '        uint8_t *out=reinterpret_cast<uint8_t *>(bootMapping->getVirtualAddress());\n'
+         '        for(uint32_t y=0;y<height && uint64_t(y+1)*video.v_rowBytes<=bootMapping->getLength();++y)\n'
+         '            if(source->readBytes(sourceOffset+uint64_t(y)*shownStride,out+uint64_t(y)*video.v_rowBytes,uint64_t(width)*4)!=uint64_t(width)*4)return;\n'),
+        ('                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),\n'
+         '                           native_legacy_surface_allocation(surface),memory->getLength())) {\n',
+         '                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),\n'
+         '                           native_legacy_surface_allocation(surface),memory->getLength()) &&\n'
+         '                       tb710fu_gop_plane_span(native_legacy_surface_base_offset(surface),\n'
+         '                           native_legacy_surface_stride(surface),height,memory->getLength(),nullptr,nullptr)) {\n'),
+    )
+    for before, after in layout_patches:
+        if text.count(before) != 1:
+            raise SystemExit('NativeLegacyDisplay.cpp plane-layout patch anchor changed: ' + before.split('\n')[0])
+        text = text.replace(before, after, 1)
+
+    sample_patches = (
+        ('extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);\n',
+         'extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);\n'
+         'extern "C" uint64_t native_legacy_gop_sample_begin(uint32_t *,unsigned,const void *,uint64_t,uint64_t,\n'
+         '    const volatile void *,uint64_t,uint64_t,uint32_t,uint32_t);\n'
+         'extern "C" void native_legacy_gop_sample_end(uint64_t,uint64_t,const uint32_t *,const void *,uint64_t,uint64_t,uint32_t,\n'
+         '    const volatile void *,uint64_t,uint32_t,uint32_t);\n'
+         'extern "C" bool native_legacy_gop_frame_begin(const void *,uint64_t,uint64_t,\n'
+         '    const volatile void *,uint64_t,uint64_t,uint32_t,uint32_t);\n'
+         'extern "C" void native_legacy_gop_frame_abort(void);\n'
+         'extern "C" void native_legacy_gop_frame_end(uint64_t,uint32_t,const volatile void *,uint64_t,uint32_t,uint32_t);\n'),
+        ('        uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
+         '        uint64_t stored=UINT64_MAX;\n',
+         '        const volatile void *scanout=reinterpret_cast<const volatile void *>(bootMapping->getVirtualAddress());\n'
+         '        uint32_t sampledSource[64];\n'
+         '        const uint64_t sampleFrame=native_legacy_gop_sample_begin(sampledSource,64,sourcePixels,sourceBytes,\n'
+         '            sourceStride,scanout,bootMapping->getLength(),video.v_rowBytes,width,height);\n'
+         '        const uint64_t sampleTime=sampleFrame?nowUs():0;\n'
+         '        const bool captureFrame=native_legacy_gop_frame_begin(sourcePixels,sourceBytes,sourceStride,\n'
+         '            scanout,bootMapping->getLength(),video.v_rowBytes,width,height);\n'
+         '        const uint64_t captureTime=captureFrame?nowUs():0;\n'
+         '        uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
+         '        uint64_t stored=UINT64_MAX;\n'),
+        ('                sourceBytes,sourceStride,width,height)) {\n'
+         '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '            }\n'
+         '            stored=length;\n',
+         '                sourceBytes,sourceStride,width,height)) {\n'
+         '                if(captureFrame)native_legacy_gop_frame_abort();\n'
+         '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '            }\n'
+         '            stored=length;\n'),
+        ('native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}\n'
+         '        OSSafeReleaseNULL(source);transferred=true;countFormat(8);\n',
+         'native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}\n'
+         '        if(sampleFrame)native_legacy_gop_sample_end(sampleFrame,sampleTime,sampledSource,sourcePixels,\n'
+         '            sourceStride,sourceOffset,native_legacy_surface_format(surface),scanout,video.v_rowBytes,width,height);\n'
+         '        if(captureFrame)native_legacy_gop_frame_end(captureTime,native_legacy_surface_format(surface),\n'
+         '            scanout,video.v_rowBytes,width,height);\n'
+         '        OSSafeReleaseNULL(source);transferred=true;countFormat(8);\n'),
+    )
+    for before, after in sample_patches:
+        if text.count(before) != 1:
+            raise SystemExit('NativeLegacyDisplay.cpp pixel-observation patch anchor changed: ' + before.split('\n')[0])
+        text = text.replace(before, after, 1)
+
+    # pl126: the panel has no gamma hardware and the render server never calls
+    # setGammaTable - the hardware log of a working boot shows only mode 5, 2 and
+    # 6 ever asked for, so nothing between the compositor and the scanout encodes
+    # a linear-light surface. A photograph of the lock screen measured 173 where
+    # macOS shows 215, while full white stayed 255: the whole mid range is
+    # collapsed, not the contrast. Encode sRGB in the CPU copy instead, and let
+    # boot-arg fb-gamma select the variant so one kernel answers the question
+    # twice: 0 or absent is the previous behaviour, 1 adds the table, 2 adds the
+    # table and DefaultColorSpaceIsSRGB (which also asks the render server to
+    # encode, and would double-encode if the table were on as well).
+    srgb_rows = (
+        (0, 13, 22, 28, 34, 38, 42, 46, 50, 53, 56, 59, 61, 64, 66, 69),
+        (71, 73, 75, 77, 79, 81, 83, 85, 86, 88, 90, 92, 93, 95, 96, 98),
+        (99, 101, 102, 104, 105, 106, 108, 109, 110, 112, 113, 114, 115, 117, 118, 119),
+        (120, 121, 122, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136),
+        (137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 148, 149, 150, 151),
+        (152, 153, 154, 155, 155, 156, 157, 158, 159, 159, 160, 161, 162, 163, 163, 164),
+        (165, 166, 167, 167, 168, 169, 170, 170, 171, 172, 173, 173, 174, 175, 175, 176),
+        (177, 178, 178, 179, 180, 180, 181, 182, 182, 183, 184, 185, 185, 186, 187, 187),
+        (188, 189, 189, 190, 190, 191, 192, 192, 193, 194, 194, 195, 196, 196, 197, 197),
+        (198, 199, 199, 200, 200, 201, 202, 202, 203, 203, 204, 205, 205, 206, 206, 207),
+        (208, 208, 209, 209, 210, 210, 211, 212, 212, 213, 213, 214, 214, 215, 215, 216),
+        (216, 217, 218, 218, 219, 219, 220, 220, 221, 221, 222, 222, 223, 223, 224, 224),
+        (225, 226, 226, 227, 227, 228, 228, 229, 229, 230, 230, 231, 231, 232, 232, 233),
+        (233, 234, 234, 235, 235, 236, 236, 237, 237, 238, 238, 238, 239, 239, 240, 240),
+        (241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246, 246, 247, 247, 248),
+        (248, 249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254, 255, 255),
+    )
+    table = ''.join('    ' + ','.join(str(v) for v in row) + ',\n' for row in srgb_rows)
+    srgb_helper = (
+        '// pl126: sRGB encoding in the scanout copy (boot-arg fb-gamma, see below).\n'
+        '// The 256 entries are the exact sRGB transfer function, rounded: v<=0.0031308\n'
+        '// is v*12.92, everything else 1.055*v^(1/2.4)-0.055. The kernel has no pow(),\n'
+        '// so the table is written out instead of computed.\n'
+        'static const uint8_t native_legacy_srgb_table[256]={\n' + table + '};\n'
+        '// 0 or absent: off, the previous behaviour. 1: encode the copy here. 2: leave the\n'
+        '// copy alone and advertise DefaultColorSpaceIsSRGB instead, so the render server\n'
+        '// encodes before it hands the surface over. The two are exclusive: asking for both\n'
+        '// would encode twice, which is why one boot-arg selects one of the three.\n'
+        'static inline unsigned native_legacy_gamma_mode(void) {\n'
+        '    static unsigned mode=0xffffffffu;\n'
+        '    if(mode==0xffffffffu){unsigned v=0;PE_parse_boot_argn("fb-gamma",&v,sizeof v);mode=v;}\n'
+        '    return mode;\n'
+        '}\n'
+        'static inline uint32_t native_legacy_srgb_pixel(uint32_t p) {\n'
+        '    return (p&0xff000000u)|((uint32_t)native_legacy_srgb_table[(p>>16)&0xff]<<16)|\n'
+        '        ((uint32_t)native_legacy_srgb_table[(p>>8)&0xff]<<8)|(uint32_t)native_legacy_srgb_table[p&0xff];\n'
+        '}\n'
+        '// Same layout and validation as native_legacy_copy_pixels; only the colour channels\n'
+        '// go through the table. Alpha is copied through untouched, as the plain path does.\n'
+        'static inline int native_legacy_copy_pixels_srgb(volatile void *destination,\n'
+        '    uint64_t destinationBytes, uint64_t destinationStride, const void *source,\n'
+        '    uint64_t sourceBytes, uint64_t sourceStride, uint32_t width, uint32_t height) {\n'
+        '    if (!native_legacy_copy_layout(destination,destinationBytes,destinationStride,\n'
+        '        source,sourceBytes,sourceStride,width,height)) return 0;\n'
+        '    uintptr_t dst=(uintptr_t)destination, src=(uintptr_t)source;\n'
+        '    int wide=!(dst&7) && !(destinationStride&7);\n'
+        '    for (uint32_t row=0;row<height;++row) {\n'
+        '        volatile uint32_t *out=(volatile uint32_t *)(dst+row*destinationStride);\n'
+        '        const unsigned char *in=(const unsigned char *)(src+row*sourceStride);\n'
+        '        uint32_t column=0;\n'
+        '        if (wide) {\n'
+        '            volatile uint64_t *out64=(volatile uint64_t *)out;\n'
+        '            for (;column+2<=width;column+=2) {\n'
+        '                uint32_t a,b;\n'
+        '                __builtin_memcpy(&a,in+(uint64_t)column*4,4);__builtin_memcpy(&b,in+(uint64_t)column*4+4,4);\n'
+        '                out64[column/2]=((uint64_t)native_legacy_srgb_pixel(b)<<32)|native_legacy_srgb_pixel(a);\n'
+        '            }\n'
+        '        }\n'
+        '        for (;column<width;++column) {\n'
+        '            uint32_t value;\n'
+        '            __builtin_memcpy(&value,in+(uint64_t)column*4,4);\n'
+        '            out[column]=native_legacy_srgb_pixel(value);\n'
+        '        }\n'
+        '    }\n'
+        '    return 1;\n'
+        '}\n'
+        '// What the swap path calls: the plain move unless fb-gamma=1 asks for encoding here.\n'
+        '// Mode 2 leaves the bytes alone because the render server is asked to encode instead.\n'
+        'static inline int native_legacy_copy_scanout(volatile void *destination,uint64_t destinationBytes,\n'
+        '    uint64_t destinationStride,const void *source,uint64_t sourceBytes,uint64_t sourceStride,\n'
+        '    uint32_t width,uint32_t height) {\n'
+        '    if (native_legacy_gamma_mode()!=1) return native_legacy_copy_pixels(destination,destinationBytes,\n'
+        '        destinationStride,source,sourceBytes,sourceStride,width,height);\n'
+        '    return native_legacy_copy_pixels_srgb(destination,destinationBytes,destinationStride,\n'
+        '        source,sourceBytes,sourceStride,width,height);\n'
+        '}\n')
+    color_patches = (
+        ('#include <kern/thread.h>\n#endif\n',
+         '#include <kern/thread.h>\n#endif\n' + srgb_helper),
+        ('!attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanFalse) ||',
+         '!attributes->setObject("DefaultColorSpaceIsSRGB",native_legacy_gamma_mode()>=2?kOSBooleanTrue:kOSBooleanFalse) ||'),
+        ('if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),',
+         'if(!native_legacy_copy_scanout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),'),
+        # The differential copy stores only the bytes that differ, straight from the source:
+        # with the table on it would leave the first frame encoded and every later one raw.
+        ('if(diffOff<0){unsigned v=0;PE_parse_boot_argn("fb-diff",&v,sizeof v);diffOff=(v!=1);}\n',
+         'if(diffOff<0){unsigned v=0;PE_parse_boot_argn("fb-diff",&v,sizeof v);diffOff=(v!=1)||native_legacy_gamma_mode()==1;}\n'),
+    )
+    for before, after in color_patches:
+        if text.count(before) != 1:
+            raise SystemExit('NativeLegacyDisplay.cpp color patch anchor changed: ' + before.split('\n')[0])
+        text = text.replace(before, after, 1)
     return text
 
 
@@ -542,7 +771,8 @@ def main():
     gen_display = output / DISPLAY_SOURCE
     gen_display.write_text(transform_display(gop_dir / DISPLAY_SOURCE))
 
-    includes = [output, gop_dir, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
+    includes = [output, gop_dir, device / 'package', tree / '.cache/xnu-work/osfmk',
+                tree / '.cache/xnu-work/libkern']
     objects = []
     for path, extra_flags in ((gen_display, ['-DNATIVE_LEGACY_MACOS=1']),):
         obj = output / (path.stem + '.o')
@@ -648,6 +878,7 @@ def main():
     (output / 'build-report.json').write_text(json.dumps({
         'archive': str(archive),
         'archive_sha256': digest,
+        'layout_header_sha256': sha(device / 'package/GopDisplayLayout.h'),
         'gop_revision': expected_gop,
         'fixture_sha256': report.get('fixture_sha256', sha(fixture_path)),
         'instance_size': report.get('instance_size', abi['instance_size']),
