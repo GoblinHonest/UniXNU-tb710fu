@@ -154,6 +154,52 @@ int tb710fu_nvt_write_byte(struct tb710fu_nvt_chip *chip, uint32_t address, uint
  * bring-up knob: when non-zero the controller is taken through the vendor
  * reset sequence first (engine reset 0x5A at 0x7FFF80, bootloader reset 0x69
  * at SWRST_SIF) which is required only when the firmware has to be reloaded. */
+#define TB710FU_NVT_EVENT_HOST_CMD   0x50u
+#define TB710FU_NVT_EVENT_RESET_COMP 0x60u
+#define TB710FU_NVT_EVENT_FWINFO     0x78u
+#define TB710FU_NVT_HOST_CMD_FW_CRC  0xAEu
+#define TB710FU_NVT_RESET_STATE_INIT 0xA0u
+#define TB710FU_NVT_RESET_STATE_MAX  0xAFu
+#define TB710FU_NVT_MAX_PARTITIONS   64u
+#define TB710FU_NVT_BULK_WRITE_CHUNK 2048u
+
+struct tb710fu_nvt_fw_info {
+    uint8_t fw_ver;
+    uint8_t fw_ver_bar;
+    uint8_t x_num;
+    uint8_t y_num;
+    uint16_t abs_x_max;
+    uint16_t abs_y_max;
+    uint8_t proto;
+    uint8_t fw_type;
+    uint16_t pid;
+    int valid;
+};
+
+struct tb710fu_nvt_dl_diag {
+    unsigned attempt;
+    unsigned stage;
+    int rc;
+    unsigned partitions;
+    int cascade_2nd_header;
+    uint32_t event_buf;
+    uint8_t wait_value;
+    uint8_t reset_state[5];
+    uint8_t crc_flags;
+    uint32_t g_ilm_crc;
+    uint32_t r_ilm_crc;
+    uint32_t g_dlm_crc;
+    uint32_t r_dlm_crc;
+};
+
+int tb710fu_nvt_read_fw_info(struct tb710fu_nvt_chip *chip, uint32_t event_buf,
+                             struct tb710fu_nvt_fw_info *info);
+
+/* Full NT36532 no-flash host download (SWRST_SIF -> BLD HW CRC -> TX_AUTO_COPY ->
+ * partition SRAM writes -> FW CRC enable -> BOOT_RDY -> reset-state check). */
+int tb710fu_nvt_download_firmware(struct tb710fu_nvt_chip *chip, const uint8_t *image,
+                                  size_t bytes, struct tb710fu_nvt_dl_diag *diag);
+
 int tb710fu_nvt_identify(struct tb710fu_nvt_chip *chip, int reset_first);
 
 int tb710fu_nvt_bootloader_reset(struct tb710fu_nvt_chip *chip);

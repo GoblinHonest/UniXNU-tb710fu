@@ -207,6 +207,347 @@ int tb710fu_nvt_read_frame(struct tb710fu_nvt_chip *chip, uint8_t *frame)
     return tb710fu_nvt_read(chip, chip->event_buf, &frame[1], TB710FU_NVT_FRAME_BYTES);
 }
 
+/* ---- NT36532 host firmware download (vendor no-flash protocol) ---- */
+
+static uint32_t nvt_le32(const uint8_t *buf, size_t off)
+{
+    return (uint32_t)buf[off] | ((uint32_t)buf[off + 1u] << 8) |
+           ((uint32_t)buf[off + 2u] << 16) | ((uint32_t)buf[off + 3u] << 24);
+}
+
+static uint32_t nvt_crc32_words(const uint8_t *data, size_t len, size_t avail)
+{
+    uint32_t checksum = 0xFFFFFFFFu;
+    const size_t words = (len + 4u) / 4u;
+    size_t i;
+
+    for (i = 0u; i < words; ++i) {
+        uint32_t w = 0u;
+        unsigned b;
+        for (b = 0u; b < 4u; ++b) {
+            const size_t at = i * 4u + b;
+            if (at < avail) w |= (uint32_t)data[at] << (8u * b);
+        }
+        checksum ^= w;
+        for (b = 0u; b < 32u; ++b) {
+            checksum = (checksum & 0x80000000u) ? ((checksum << 1u) ^ 0x04C11DB7u)
+                                                : (checksum << 1u);
+        }
+    }
+    return checksum;
+}
+
+static int nvt_write_sram_bulk(struct tb710fu_nvt_chip *chip, uint32_t sram_addr,
+                               const uint8_t *data, size_t len)
+{
+    size_t done = 0u;
+    size_t chunk_cap;
+
+    if (!chip || !chip->scratch || !data || len == 0u) return TB710FU_NVT_ERR_PARAM;
+    chunk_cap = chip->scratch_bytes > 1u ? chip->scratch_bytes - 1u : 0u;
+    if (chunk_cap > TB710FU_NVT_BULK_WRITE_CHUNK) chunk_cap = TB710FU_NVT_BULK_WRITE_CHUNK;
+    if (chunk_cap == 0u) return TB710FU_NVT_ERR_PARAM;
+
+    while (done < len) {
+        size_t chunk = len - done;
+        int rc;
+        if (chunk > chunk_cap) chunk = chunk_cap;
+        rc = nvt_set_page(chip, sram_addr + (uint32_t)done);
+        if (rc != TB710FU_NVT_OK) return rc;
+        chip->scratch[0] = (uint8_t)(((sram_addr + done) & 0x7Fu) | 0x80u);
+        memcpy(&chip->scratch[1], data + done, chunk);
+        rc = nvt_xfer(chip, chip->scratch, NULL, chunk + 1u);
+        if (rc != TB710FU_NVT_OK) return rc;
+        done += chunk;
+    }
+    return TB710FU_NVT_OK;
+}
+
+static int nvt_write_le3(struct tb710fu_nvt_chip *chip, uint32_t addr, uint32_t value)
+{
+    uint8_t b[3] = {(uint8_t)value, (uint8_t)(value >> 8), (uint8_t)(value >> 16)};
+    return tb710fu_nvt_write(chip, addr, b, sizeof(b));
+}
+
+static int nvt_write_le4(struct tb710fu_nvt_chip *chip, uint32_t addr, uint32_t value)
+{
+    uint8_t b[4] = {(uint8_t)value, (uint8_t)(value >> 8),
+                    (uint8_t)(value >> 16), (uint8_t)(value >> 24)};
+    return tb710fu_nvt_write(chip, addr, b, sizeof(b));
+}
+
+int tb710fu_nvt_read_fw_info(struct tb710fu_nvt_chip *chip, uint32_t event_buf,
+                             struct tb710fu_nvt_fw_info *info)
+{
+    uint8_t b[38];
+    int attempt;
+
+    if (!chip || !info) return TB710FU_NVT_ERR_PARAM;
+    memset(info, 0, sizeof(*info));
+    for (attempt = 0; attempt < 4; ++attempt) {
+        int rc = tb710fu_nvt_read(chip, event_buf + TB710FU_NVT_EVENT_FWINFO, b, sizeof(b));
+        if (rc != TB710FU_NVT_OK) return rc;
+        if ((uint8_t)(b[0] + b[1]) == 0xFFu && b[0] != 0x00u && b[0] != 0xFFu) {
+            info->fw_ver = b[0];
+            info->fw_ver_bar = b[1];
+            info->x_num = b[2];
+            info->y_num = b[3];
+            info->abs_x_max = (uint16_t)(((uint16_t)b[4] << 8) | b[5]);
+            info->abs_y_max = (uint16_t)(((uint16_t)b[6] << 8) | b[7]);
+            info->proto = b[12];
+            info->fw_type = b[13];
+            info->pid = (uint16_t)(((uint16_t)b[35] << 8) | b[34]);
+            info->valid = 1;
+            return TB710FU_NVT_OK;
+        }
+        if (chip->bus && chip->bus->delay_ms) chip->bus->delay_ms(chip->bus->ctx, 5u);
+    }
+    return TB710FU_NVT_ERR_FW;
+}
+
+struct nvt_dl_part {
+    uint32_t bin_addr;
+    uint32_t sram_addr;
+    uint32_t size;
+    uint32_t crc;
+};
+
+static int nvt_parse_dl_partitions(const uint8_t *d, size_t size,
+                                   struct nvt_dl_part *parts, unsigned *out_count,
+                                   int *out_casc2)
+{
+    uint32_t end;
+    int casc2;
+    unsigned info_num = 0u;
+    unsigned ovly_info, ovly_num;
+    unsigned count, i;
+    uint32_t pos = 0x30u;
+    int found_hdr = 0;
+
+    if (!d || size < 0x40u) return TB710FU_NVT_ERR_FW;
+    end = nvt_le32(d, 0u);
+    if (end < 0x30u || end > size) return TB710FU_NVT_ERR_FW;
+    casc2 = (d[0x20] & 0x02u) >> 1;
+    if (casc2) {
+        while (pos < end / 2u) {
+            info_num++;
+            pos += 0x10u;
+        }
+        info_num += 1u;
+    } else {
+        while (pos < end) {
+            info_num++;
+            pos += 0x10u;
+        }
+    }
+    ovly_info = (d[0x28] & 0x10u) >> 4;
+    ovly_num = ovly_info ? (d[0x28] & 0x0Fu) : 0u;
+    count = 2u + ovly_num + info_num;
+    if (count > TB710FU_NVT_MAX_PARTITIONS) return TB710FU_NVT_ERR_FW;
+
+    for (i = 0u; i < count; ++i) {
+        struct nvt_dl_part *p = &parts[i];
+        memset(p, 0, sizeof(*p));
+        if (i < 2u) {
+            p->bin_addr = nvt_le32(d, i * 12u);
+            p->sram_addr = nvt_le32(d, i * 12u + 4u);
+            p->size = nvt_le32(d, i * 12u + 8u);
+            if (p->size == 0u || (uint64_t)p->bin_addr + p->size > size)
+                return TB710FU_NVT_ERR_FW;
+            /* Stock no-flash packages store the hardware CRC words at 0x18 / 0x1C;
+             * fall back to computing the vendor word-wise CRC-32 if zero. */
+            p->crc = nvt_le32(d, 0x18u + i * 4u);
+            if (p->crc == 0u) {
+                p->crc = nvt_crc32_words(d + p->bin_addr, p->size, size - p->bin_addr);
+            }
+        } else if (i < 2u + info_num) {
+            uint32_t off;
+            if (!found_hdr) {
+                off = 0x30u + 0x10u * (i - 2u);
+            } else if (casc2) {
+                off = end - 0x10u;
+            } else {
+                off = 0x30u + 0x10u * (i - 2u);
+            }
+            if ((uint64_t)off + 16u > size) return TB710FU_NVT_ERR_FW;
+            p->sram_addr = nvt_le32(d, off);
+            p->size = nvt_le32(d, off + 4u);
+            p->bin_addr = nvt_le32(d, off + 8u);
+            p->crc = nvt_le32(d, off + 12u);
+            if (p->bin_addr < end && p->size != 0u) found_hdr = 1;
+        } else {
+            const uint32_t off = parts[1].bin_addr + 0x10u * (i - 2u - info_num);
+            if ((uint64_t)off + 16u > size) return TB710FU_NVT_ERR_FW;
+            p->sram_addr = nvt_le32(d, off);
+            p->size = nvt_le32(d, off + 4u);
+            p->bin_addr = nvt_le32(d, off + 8u);
+            p->crc = nvt_le32(d, off + 12u);
+        }
+        if (p->size != 0u && (uint64_t)p->bin_addr + p->size > size)
+            return TB710FU_NVT_ERR_FW;
+    }
+
+    *out_count = count;
+    *out_casc2 = casc2;
+    return TB710FU_NVT_OK;
+}
+
+static void nvt_read_dl_crc_diag(struct tb710fu_nvt_chip *chip, struct tb710fu_nvt_dl_diag *diag)
+{
+    uint8_t b[4] = {0};
+    if (tb710fu_nvt_read(chip, TB710FU_NVT_BLD_ILM_DLM_CRC, b, 1u) == TB710FU_NVT_OK)
+        diag->crc_flags = b[0];
+    if (tb710fu_nvt_read(chip, TB710FU_NVT_G_ILM_CHECKSUM, b, 4u) == TB710FU_NVT_OK)
+        diag->g_ilm_crc = nvt_le32(b, 0u);
+    if (tb710fu_nvt_read(chip, TB710FU_NVT_R_ILM_CHECKSUM, b, 4u) == TB710FU_NVT_OK)
+        diag->r_ilm_crc = nvt_le32(b, 0u);
+    if (tb710fu_nvt_read(chip, TB710FU_NVT_G_DLM_CHECKSUM, b, 4u) == TB710FU_NVT_OK)
+        diag->g_dlm_crc = nvt_le32(b, 0u);
+    if (tb710fu_nvt_read(chip, TB710FU_NVT_R_DLM_CHECKSUM, b, 4u) == TB710FU_NVT_OK)
+        diag->r_dlm_crc = nvt_le32(b, 0u);
+}
+
+int tb710fu_nvt_download_firmware(struct tb710fu_nvt_chip *chip, const uint8_t *image,
+                                  size_t bytes, struct tb710fu_nvt_dl_diag *diag)
+{
+    struct nvt_dl_part parts[TB710FU_NVT_MAX_PARTITIONS];
+    struct tb710fu_nvt_dl_diag local_diag;
+    unsigned count = 0u;
+    int casc2 = 0;
+    unsigned attempt;
+    int rc;
+    const uint32_t primary_buf = chip ? chip->event_buf : TB710FU_NVT_EVENT_BUF_E;
+    const uint32_t alt_buf = (primary_buf == TB710FU_NVT_EVENT_BUF_E) ? TB710FU_NVT_EVENT_BUF
+                                                                      : TB710FU_NVT_EVENT_BUF_E;
+
+    if (!chip || !chip->bus || !image) return TB710FU_NVT_ERR_PARAM;
+    memset(&local_diag, 0, sizeof(local_diag));
+    if (!diag) diag = &local_diag;
+    memset(diag, 0, sizeof(*diag));
+    diag->event_buf = primary_buf;
+
+    rc = nvt_parse_dl_partitions(image, bytes, parts, &count, &casc2);
+    if (rc != TB710FU_NVT_OK) {
+        diag->rc = rc;
+        return rc;
+    }
+    diag->partitions = count;
+    diag->cascade_2nd_header = casc2;
+
+    for (attempt = 0u; attempt < 3u; ++attempt) {
+        unsigned i;
+        uint8_t zeros[7] = {0};
+        diag->attempt = attempt + 1u;
+
+        /* Stage 1: Bootloader reset */
+        diag->stage = 1u;
+        rc = tb710fu_nvt_bootloader_reset(chip);
+        if (rc != TB710FU_NVT_OK) { diag->rc = rc; continue; }
+
+        /* Stage 2: Program bootloader hardware CRC registers for ILM + DLM */
+        diag->stage = 2u;
+        rc = nvt_write_le3(chip, TB710FU_NVT_ILM_DES, parts[0].sram_addr);
+        if (rc == TB710FU_NVT_OK) rc = nvt_write_le3(chip, TB710FU_NVT_ILM_LENGTH, parts[0].size);
+        if (rc == TB710FU_NVT_OK) rc = nvt_write_le4(chip, TB710FU_NVT_G_ILM_CHECKSUM, parts[0].crc);
+        if (rc == TB710FU_NVT_OK) rc = nvt_write_le3(chip, TB710FU_NVT_DLM_DES, parts[1].sram_addr);
+        if (rc == TB710FU_NVT_OK) rc = nvt_write_le3(chip, TB710FU_NVT_DLM_LENGTH, parts[1].size);
+        if (rc == TB710FU_NVT_OK) rc = nvt_write_le4(chip, TB710FU_NVT_G_DLM_CHECKSUM, parts[1].crc);
+        if (rc != TB710FU_NVT_OK) { diag->rc = rc; continue; }
+
+        /* Stage 3: Enable cascade auto-copy when firmware carries 2nd header */
+        if (casc2) {
+            diag->stage = 3u;
+            rc = tb710fu_nvt_write_byte(chip, TB710FU_NVT_TX_AUTO_COPY_EN, 0x56u);
+            if (rc != TB710FU_NVT_OK) { diag->rc = rc; continue; }
+        }
+
+        /* Stage 4: Stream all non-empty partitions to controller SRAM (size+1 per vendor protocol) */
+        diag->stage = 4u;
+        for (i = 0u; i < count; ++i) {
+            uint32_t wlen;
+            if (parts[i].size == 0u) continue;
+            wlen = parts[i].size + 1u;
+            if ((uint64_t)parts[i].bin_addr + wlen > bytes) wlen = parts[i].size;
+            rc = nvt_write_sram_bulk(chip, parts[i].sram_addr, image + parts[i].bin_addr, wlen);
+            if (rc != TB710FU_NVT_OK) break;
+        }
+        if (rc != TB710FU_NVT_OK) { diag->rc = rc; continue; }
+
+        /* Stage 5: Wait for cascade TX auto-copy completion */
+        if (casc2) {
+            unsigned poll;
+            diag->stage = 5u;
+            rc = TB710FU_NVT_ERR_TIMEOUT;
+            for (poll = 0u; poll < 200u; ++poll) {
+                uint8_t v = 0xFFu;
+                int rr = tb710fu_nvt_read(chip, TB710FU_NVT_TX_AUTO_COPY_EN, &v, 1u);
+                if (rr != TB710FU_NVT_OK) { rc = rr; break; }
+                diag->wait_value = v;
+                if (v == 0u) { rc = TB710FU_NVT_OK; break; }
+                if (chip->bus->delay_ms) chip->bus->delay_ms(chip->bus->ctx, 1u);
+            }
+            if (rc != TB710FU_NVT_OK) { diag->rc = rc; continue; }
+        }
+
+        /* Stage 6: Arm firmware CRC enable on both candidate event buffers (neither overlaps SRAM code) */
+        diag->stage = 6u;
+        rc = tb710fu_nvt_write(chip, primary_buf + TB710FU_NVT_EVENT_RESET_COMP, zeros, sizeof(zeros));
+        if (rc == TB710FU_NVT_OK)
+            rc = tb710fu_nvt_write_byte(chip, primary_buf + TB710FU_NVT_EVENT_HOST_CMD,
+                                        TB710FU_NVT_HOST_CMD_FW_CRC);
+        if (rc == TB710FU_NVT_OK)
+            rc = tb710fu_nvt_write(chip, alt_buf + TB710FU_NVT_EVENT_RESET_COMP, zeros, sizeof(zeros));
+        if (rc == TB710FU_NVT_OK)
+            rc = tb710fu_nvt_write_byte(chip, alt_buf + TB710FU_NVT_EVENT_HOST_CMD,
+                                        TB710FU_NVT_HOST_CMD_FW_CRC);
+        if (rc != TB710FU_NVT_OK) { diag->rc = rc; continue; }
+
+        /* Stage 7: Release MCU from bootloader */
+        diag->stage = 7u;
+        rc = tb710fu_nvt_write_byte(chip, TB710FU_NVT_BOOT_RDY, 1u);
+        if (rc != TB710FU_NVT_OK) { diag->rc = rc; continue; }
+        if (chip->bus->delay_ms) chip->bus->delay_ms(chip->bus->ctx, 5u);
+
+        /* Stage 8: Wait for firmware reset-complete state (0xA0..0xAF) and lock event_buf */
+        diag->stage = 8u;
+        rc = TB710FU_NVT_ERR_TIMEOUT;
+        for (i = 0u; i < 40u; ++i) {
+            uint8_t b1[5] = {0};
+            uint8_t b2[5] = {0};
+            int r1 = tb710fu_nvt_read(chip, primary_buf + TB710FU_NVT_EVENT_RESET_COMP, b1, sizeof(b1));
+            if (r1 != TB710FU_NVT_OK) { rc = r1; break; }
+            memcpy(diag->reset_state, b1, sizeof(b1));
+            if (b1[0] >= TB710FU_NVT_RESET_STATE_INIT && b1[0] <= TB710FU_NVT_RESET_STATE_MAX) {
+                chip->event_buf = primary_buf;
+                diag->event_buf = primary_buf;
+                rc = TB710FU_NVT_OK;
+                break;
+            }
+            if (tb710fu_nvt_read(chip, alt_buf + TB710FU_NVT_EVENT_RESET_COMP, b2, sizeof(b2)) ==
+                TB710FU_NVT_OK) {
+                if (b2[0] >= TB710FU_NVT_RESET_STATE_INIT && b2[0] <= TB710FU_NVT_RESET_STATE_MAX) {
+                    memcpy(diag->reset_state, b2, sizeof(b2));
+                    chip->event_buf = alt_buf;
+                    diag->event_buf = alt_buf;
+                    rc = TB710FU_NVT_OK;
+                    break;
+                }
+            }
+            if (chip->bus->delay_ms) chip->bus->delay_ms(chip->bus->ctx, 10u);
+        }
+        if (rc == TB710FU_NVT_OK) {
+            diag->stage = 0u;
+            diag->rc = TB710FU_NVT_OK;
+            nvt_read_dl_crc_diag(chip, diag);
+            return TB710FU_NVT_OK;
+        }
+        diag->rc = rc;
+    }
+
+    nvt_read_dl_crc_diag(chip, diag);
+    return diag->rc ? diag->rc : TB710FU_NVT_ERR_TIMEOUT;
+}
+
 int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
                               unsigned width, unsigned height,
                               struct tb710fu_nvt_point *points, size_t capacity)

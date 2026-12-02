@@ -62,6 +62,10 @@ extern "C" {
 #include "Tb710fuNvtFirmware.h"
 #include "Tb710fuSpmi.h"
 #include "Tb710fuTracker.h"
+
+int tb710fu_fw_open_addon_path(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
+int tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
+void tb710fu_fw_close(void *handle) __attribute__((weak_import));
 }
 
 #if defined(__arm64e__)
@@ -187,6 +191,10 @@ volatile uint32_t gKeySleeps = 0u;
 volatile uint32_t gTouchReady = 0u;
 volatile uint32_t gKeysReady = 0u;
 volatile uint32_t gTouchSpiMode = 0u;
+volatile uint32_t gTouchFwVer = 0u;
+uint8_t *gTouchFw = nullptr;
+size_t gTouchFwBytes = 0u;
+int gTouchFwAddonRc = -1;
 
 uint64_t now_ns(void)
 {
@@ -779,10 +787,17 @@ bool touch_prepare(void)
     }
     {
         Region irqPin{}, rstPin{};
-        uint32_t irqCfg = 0, irqIo = 0, rstCfg = 0, rstIo = 0;
+        uint32_t irqCfg = 0, irqAfter = 0, irqIo = 0, rstCfg = 0, rstIo = 0;
         if (map_region(TB710FU_TLMM_BASE + TB710FU_GPIO_TS_IRQ * TB710FU_TLMM_GPIO_STRIDE,
                        TB710FU_TLMM_GPIO_STRIDE, irqPin)) {
             irqCfg = rd32(irqPin, 0u);
+            /* DTS irq-gpios = <&tlmm 162 0x2001> (ACTIVE_LOW | PULL_UP). UEFI leaves
+             * pull-down (0x0001) which holds active-low IRQ low; switch to input +
+             * pull-up (3) + 8 mA (3<<6). */
+            const uint32_t wantIrq = (irqCfg & ~(3u | (15u << 2) | (7u << 6) | (1u << 9))) |
+                                     3u | (3u << 6);
+            wr32(irqPin, 0u, wantIrq);
+            irqAfter = rd32(irqPin, 0u);
             irqIo = rd32(irqPin, 4u);
             irqPin.keep->release();
         }
@@ -792,7 +807,8 @@ bool touch_prepare(void)
             rstIo = rd32(rstPin, 4u);
             rstPin.keep->release();
         }
-        TB710FU_LOG("touch: TLMM irq162=%04x/%x rst133=%04x/%x\n", irqCfg, irqIo, rstCfg, rstIo);
+        TB710FU_LOG("touch: TLMM irq162=%04x->%04x/%x rst133=%04x/%x\n",
+                    irqCfg, irqAfter, irqIo, rstCfg, rstIo);
     }
 
     if (!map_region(TB710FU_SE4_BASE, TB710FU_SE4_BYTES, gSe)) {
@@ -931,6 +947,7 @@ void touch_loop(void)
     unsigned frames = 0u;
     unsigned errors = 0u;
     bool firstContactLogged = false;
+    bool firstRawLogged = false;
     bool waitForLift = false;
     uint8_t pointerId = 0u;
     uint16_t pointerX = 0u;
@@ -953,14 +970,31 @@ void touch_loop(void)
             IOSleep(20);
             continue;
         }
+        if (!firstRawLogged) {
+            bool allSame = true;
+            for (unsigned k = 1u; k < 6u; ++k) {
+                if (reportBuf[k] != reportBuf[0]) { allSame = false; break; }
+            }
+            if (!(allSame && (reportBuf[0] == 0x00u || reportBuf[0] == 0xFFu || reportBuf[0] == 0x77u))) {
+                firstRawLogged = true;
+                TB710FU_LOG("touch: first non-idle pkt: %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x\n",
+                            reportBuf[0], reportBuf[1], reportBuf[2], reportBuf[3], reportBuf[4], reportBuf[5],
+                            reportBuf[6], reportBuf[7], reportBuf[8], reportBuf[9], reportBuf[10], reportBuf[11]);
+            }
+        }
         count = tb710fu_nvt_decode_points(reportBuf, sizeof(reportBuf),
                                           TB710FU_PANEL_WIDTH, TB710FU_PANEL_HEIGHT,
                                           rawPoints, TB710FU_NVT_MAX_CONTACTS);
         if (count == TB710FU_NVT_ERR_FRAME) {
+            if (reportBuf[0] == 0x77u) {
+                IOSleep(10);
+                continue;
+            }
             errors++;
             __atomic_store_n(&gTouchErrors, errors, __ATOMIC_RELAXED);
             if (errors == 1u || (errors % 100u) == 0u)
-                TB710FU_LOG("touch: controller recovery/watchdog report (%u)\n", errors);
+                TB710FU_LOG("touch: controller recovery/watchdog report (%u) byte0=0x%02x\n",
+                            errors, reportBuf[0]);
             IOSleep(16);
             continue;
         }
@@ -1054,7 +1088,7 @@ void touch_loop(void)
                         frames, count, reportBuf[0], reportBuf[1], reportBuf[2],
                         reportBuf[3], reportBuf[4], reportBuf[5]);
         }
-        IOSleep(8);
+        IOSleep(count > 0 ? 8 : 10);
     }
     TB710FU_LOG("touch: loop ended\n");
     thread_terminate(current_thread());
@@ -1104,12 +1138,47 @@ void touch_start(void)
                 gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3],
                 gChip.id[4], gChip.id[5], gChip.event_buf);
     {
-        uint8_t p1[8] = {}, p2[8] = {};
-        const int r1 = tb710fu_nvt_read(&gChip, TB710FU_NVT_EVENT_BUF_E, p1, sizeof(p1));
-        const int r2 = tb710fu_nvt_read(&gChip, TB710FU_NVT_EVENT_BUF, p2, sizeof(p2));
-        TB710FU_LOG("touch: peek 11c400(rc=%d)=%02x %02x %02x %02x %02x %02x 125800(rc=%d)=%02x %02x %02x %02x %02x %02x\n",
-                    r1, p1[0], p1[1], p1[2], p1[3], p1[4], p1[5],
-                    r2, p2[0], p2[1], p2[2], p2[3], p2[4], p2[5]);
+        struct tb710fu_nvt_fw_info fwInfo{};
+        const uint32_t altBuf = (gChip.event_buf == TB710FU_NVT_EVENT_BUF_E)
+                                    ? TB710FU_NVT_EVENT_BUF
+                                    : TB710FU_NVT_EVENT_BUF_E;
+        bool running = (tb710fu_nvt_read_fw_info(&gChip, gChip.event_buf, &fwInfo) == TB710FU_NVT_OK);
+        if (!running && tb710fu_nvt_read_fw_info(&gChip, altBuf, &fwInfo) == TB710FU_NVT_OK) {
+            gChip.event_buf = altBuf;
+            running = true;
+        }
+        if (!running && gTouchFw && gTouchFwBytes > 0u) {
+            struct tb710fu_nvt_dl_diag diag{};
+            const int dlRc = tb710fu_nvt_download_firmware(&gChip, gTouchFw, gTouchFwBytes, &diag);
+            TB710FU_LOG("touch: fw download rc=%d attempt=%u stage=%u parts=%u casc2=%d buf=0x%06x "
+                        "rst=%02x %02x crc_flags=0x%02x ilm=%08x/%08x dlm=%08x/%08x\n",
+                        dlRc, diag.attempt, diag.stage, diag.partitions, diag.cascade_2nd_header,
+                        diag.event_buf, diag.reset_state[0], diag.reset_state[1], diag.crc_flags,
+                        diag.g_ilm_crc, diag.r_ilm_crc, diag.g_dlm_crc, diag.r_dlm_crc);
+            if (dlRc == TB710FU_NVT_OK) {
+                running = (tb710fu_nvt_read_fw_info(&gChip, gChip.event_buf, &fwInfo) == TB710FU_NVT_OK);
+                if (!running && tb710fu_nvt_read_fw_info(&gChip, altBuf, &fwInfo) == TB710FU_NVT_OK) {
+                    gChip.event_buf = altBuf;
+                    running = true;
+                }
+            }
+        } else if (!running) {
+            TB710FU_LOG("touch: controller has no running firmware and addon image absent (rc=%d)\n",
+                        gTouchFwAddonRc);
+        }
+        if (running) {
+            __atomic_store_n(&gTouchFwVer, (uint32_t)fwInfo.fw_ver, __ATOMIC_RELAXED);
+            TB710FU_LOG("touch: fw active buf=0x%06x ver=0x%02x/0x%02x grid=%ux%u abs=%ux%u pid=0x%04x proto=0x%02x type=0x%02x\n",
+                        gChip.event_buf, fwInfo.fw_ver, fwInfo.fw_ver_bar,
+                        fwInfo.x_num, fwInfo.y_num, fwInfo.abs_x_max, fwInfo.abs_y_max,
+                        fwInfo.pid, fwInfo.proto, fwInfo.fw_type);
+        } else {
+            uint8_t p1[8] = {}, p2[8] = {};
+            const int r1 = tb710fu_nvt_read(&gChip, TB710FU_NVT_EVENT_BUF_E, p1, sizeof(p1));
+            const int r2 = tb710fu_nvt_read(&gChip, TB710FU_NVT_EVENT_BUF, p2, sizeof(p2));
+            TB710FU_LOG("touch: fw inactive peek 11c400(rc=%d)=%02x %02x %02x %02x 125800(rc=%d)=%02x %02x %02x %02x\n",
+                        r1, p1[0], p1[1], p1[2], p1[3], r2, p2[0], p2[1], p2[2], p2[3]);
+        }
     }
 
     if (!ensure_hid_family()) return;
@@ -1371,10 +1440,12 @@ extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value)
 
 extern "C" void tb710fu_input_report(void)
 {
-    printf("TB710FU Input: touch_ready=%u mode=%u frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
+    printf("TB710FU Input: touch_ready=%u mode=%u fw=0x%02x buf=0x%06x frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
            "keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u\n",
            __atomic_load_n(&gTouchReady, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchSpiMode, __ATOMIC_RELAXED),
+           __atomic_load_n(&gTouchFwVer, __ATOMIC_RELAXED),
+           gChip.event_buf,
            __atomic_load_n(&gTouchFrames, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchErrors, __ATOMIC_RELAXED),
            __atomic_load_n(&gTouchContacts, __ATOMIC_RELAXED),
@@ -1476,6 +1547,40 @@ extern "C" int tb710fu_input_start(void)
         blEnabled == 0) {
         TB710FU_LOG("disabled (boot with tb710fu-touch=1..3 / tb710fu-keys=1 / tb710fu-backlight=1)\n");
         return 0;
+    }
+
+    /* Extract novatek_nt36532_fw.bin synchronously from NGPUADD2 BEFORE launchd
+     * exec releases the RAM addon (same window as A750 and ADSP firmware prep). */
+    if (gOptions.touch_stage == (int)TB710FU_TOUCH_FULL && !gTouchFw &&
+        tb710fu_fw_open_addon_path && tb710fu_fw_read && tb710fu_fw_close) {
+        void *handle = nullptr;
+        uint64_t sz = 0u;
+        gTouchFwAddonRc = tb710fu_fw_open_addon_path(
+            "EFI/UniXNU/firmware/Touch/novatek_nt36532_fw.bin", &handle, &sz);
+        if (gTouchFwAddonRc == 0 && handle &&
+            sz >= TB710FU_NVT_FW_MIN_BYTES && sz <= TB710FU_NVT_FW_MAX_BYTES) {
+            uint8_t *buf = (uint8_t *)IOMallocData((vm_size_t)sz);
+            if (buf && tb710fu_fw_read(handle, 0u, buf, (size_t)sz) == 0) {
+                struct tb710fu_nvt_firmware parsed{};
+                if (tb710fu_nvt_firmware_parse(buf, (size_t)sz, &parsed) == TB710FU_NVT_OK &&
+                    parsed.dlm_crc_valid) {
+                    gTouchFw = buf;
+                    gTouchFwBytes = (size_t)sz;
+                    TB710FU_LOG("firmware: staged %zu bytes from addon (ilm=0x%x+%u dlm=0x%x+%u)\n",
+                                gTouchFwBytes, parsed.ilm_address, parsed.ilm_bytes,
+                                parsed.dlm_address, parsed.dlm_bytes);
+                } else {
+                    TB710FU_LOG("firmware: addon image rejected (%llu bytes)\n",
+                                (unsigned long long)sz);
+                    IOFreeData(buf, (vm_size_t)sz);
+                    gTouchFwAddonRc = -42;
+                }
+            } else if (buf) {
+                IOFreeData(buf, (vm_size_t)sz);
+                gTouchFwAddonRc = -5;
+            }
+        }
+        if (handle) tb710fu_fw_close(handle);
     }
 
     if (!gBuf) {

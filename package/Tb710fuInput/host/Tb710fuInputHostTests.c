@@ -1005,6 +1005,129 @@ static void test_firmware(void)
     CHECK_EQ(tb710fu_nvt_firmware_parse(NULL, sizeof(image), &firmware), TB710FU_NVT_ERR_PARAM);
 }
 
+/* =========================== firmware download ============================= */
+
+struct dl_model {
+    uint32_t page;
+    int saw_swrst;
+    int saw_auto_copy;
+    int saw_boot_rdy;
+    uint32_t g_ilm;
+    uint32_t g_dlm;
+    size_t ilm_written;
+    size_t dlm_written;
+    size_t hdr1_written;
+    size_t hdr2_written;
+};
+
+static int dl_model_xfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len)
+{
+    struct dl_model *m = (struct dl_model *)ctx;
+    if (!tx || len == 0u) return -1;
+    if (tx[0] == 0xFFu && len == 3u) {
+        m->page = ((uint32_t)tx[1] << 15) | ((uint32_t)tx[2] << 7);
+        return 0;
+    }
+    if ((tx[0] & 0x80u) != 0u) {
+        const uint32_t addr = m->page | (tx[0] & 0x7Fu);
+        const size_t n = len - 1u;
+        if (addr == TB710FU_NVT_SWRST_SIF && n >= 1u && tx[1] == 0x69u) m->saw_swrst = 1;
+        else if (addr == TB710FU_NVT_TX_AUTO_COPY_EN && n >= 1u && tx[1] == 0x56u) m->saw_auto_copy = 1;
+        else if (addr == TB710FU_NVT_BOOT_RDY && n >= 1u && tx[1] == 0x01u) m->saw_boot_rdy = 1;
+        else if (addr == TB710FU_NVT_G_ILM_CHECKSUM && n == 4u)
+            m->g_ilm = (uint32_t)tx[1] | ((uint32_t)tx[2] << 8) | ((uint32_t)tx[3] << 16) | ((uint32_t)tx[4] << 24);
+        else if (addr == TB710FU_NVT_G_DLM_CHECKSUM && n == 4u)
+            m->g_dlm = (uint32_t)tx[1] | ((uint32_t)tx[2] << 8) | ((uint32_t)tx[3] << 16) | ((uint32_t)tx[4] << 24);
+        else if (addr < 0x10000u) m->ilm_written += n;
+        else if (addr >= 0x100000u && addr < 0x114000u) m->dlm_written += n;
+        else if (addr >= 0x114208u && addr < 0x114308u) m->hdr1_written += n;
+        else if (addr >= 0x114308u && addr < 0x114408u) m->hdr2_written += n;
+        return 0;
+    }
+    if (rx && len >= 3u) {
+        const uint32_t addr = m->page | (tx[0] & 0x7Fu);
+        memset(rx, 0, len);
+        if (addr == TB710FU_NVT_TX_AUTO_COPY_EN) {
+            rx[2] = 0x00u;
+        } else if (addr == TB710FU_NVT_BLD_ILM_DLM_CRC) {
+            rx[2] = 0x07u;
+        } else if (addr == TB710FU_NVT_EVENT_BUF + TB710FU_NVT_EVENT_RESET_COMP && m->saw_boot_rdy) {
+            rx[2] = 0xA0u;
+        } else if (addr == TB710FU_NVT_EVENT_BUF + TB710FU_NVT_EVENT_FWINFO && m->saw_boot_rdy && len >= 40u) {
+            rx[2 + 0] = 0x24u;
+            rx[2 + 1] = (uint8_t)(0xFFu - 0x24u);
+            rx[2 + 2] = 40u;
+            rx[2 + 3] = 60u;
+            rx[2 + 4] = (uint8_t)(3200u >> 8);
+            rx[2 + 5] = (uint8_t)(3200u & 0xFFu);
+            rx[2 + 6] = (uint8_t)(2000u >> 8);
+            rx[2 + 7] = (uint8_t)(2000u & 0xFFu);
+            rx[2 + 12] = 0xF1u;
+            rx[2 + 34] = 0x91u;
+            rx[2 + 35] = 0x5Fu;
+        }
+    }
+    return 0;
+}
+
+static void test_nvt_download(void)
+{
+    static uint8_t img[0x4000];
+    static uint8_t scratch[4096];
+    static uint8_t rx[4096];
+    struct dl_model m;
+    struct tb710fu_nvt_bus bus;
+    struct tb710fu_nvt_chip chip;
+    struct tb710fu_nvt_dl_diag diag;
+    struct tb710fu_nvt_fw_info info;
+
+    memset(&m, 0, sizeof(m));
+    memset(img, 0, sizeof(img));
+    fw_put32(img, 0x00u, 0x200u);      /* ILM bin */
+    fw_put32(img, 0x04u, 0x000000u);   /* ILM sram */
+    fw_put32(img, 0x08u, 0x0FFFu);     /* ILM size (writes 0x1000) */
+    fw_put32(img, 0x0Cu, 0x1400u);     /* DLM bin */
+    fw_put32(img, 0x10u, 0x100000u);   /* DLM sram */
+    fw_put32(img, 0x14u, 0x07FFu);     /* DLM size (writes 0x800) */
+    fw_put32(img, 0x18u, 0xF97BA55Au); /* ILM CRC */
+    fw_put32(img, 0x1Cu, 0x8E59A050u); /* DLM CRC */
+    img[0x20] = 0x03u;                 /* cascade_2nd_header = 1 */
+    /* Header-1 at 0xF0 and Header-2 at 0x1F0 (exact TB710FU layout) */
+    fw_put32(img, 0xF0u, 0x114208u);
+    fw_put32(img, 0xF4u, 0xFFu);
+    fw_put32(img, 0xF8u, 0x00u);
+    fw_put32(img, 0x1F0u, 0x114308u);
+    fw_put32(img, 0x1F4u, 0xFFu);
+    fw_put32(img, 0x1F8u, 0x100u);
+
+    bus.xfer = dl_model_xfer;
+    bus.delay_ms = NULL;
+    bus.ctx = &m;
+    CHECK_EQ(tb710fu_nvt_chip_init(&chip, &bus, scratch, sizeof(scratch), rx, sizeof(rx)), TB710FU_NVT_OK);
+    chip.event_buf = TB710FU_NVT_EVENT_BUF_E; /* Start at 0x11C400; model answers on 0x125800 */
+
+    CHECK_EQ(tb710fu_nvt_download_firmware(&chip, img, sizeof(img), &diag), TB710FU_NVT_OK);
+    CHECK_EQ(m.saw_swrst, 1);
+    CHECK_EQ(m.saw_auto_copy, 1);
+    CHECK_EQ(m.saw_boot_rdy, 1);
+    CHECK_EQ(m.g_ilm, 0xF97BA55Au);
+    CHECK_EQ(m.g_dlm, 0x8E59A050u);
+    CHECK_EQ(m.ilm_written, 0x1000u);
+    CHECK_EQ(m.dlm_written, 0x0800u);
+    CHECK_EQ(m.hdr1_written, 0x0100u);
+    CHECK_EQ(m.hdr2_written, 0x0100u);
+    CHECK_EQ(chip.event_buf, TB710FU_NVT_EVENT_BUF);
+    CHECK_EQ(diag.event_buf, TB710FU_NVT_EVENT_BUF);
+    CHECK_EQ(diag.crc_flags, 0x07u);
+
+    CHECK_EQ(tb710fu_nvt_read_fw_info(&chip, chip.event_buf, &info), TB710FU_NVT_OK);
+    CHECK_EQ(info.valid, 1);
+    CHECK_EQ(info.fw_ver, 0x24u);
+    CHECK_EQ(info.abs_x_max, 3200u);
+    CHECK_EQ(info.abs_y_max, 2000u);
+    CHECK_EQ(info.pid, 0x5F91u);
+}
+
 /* =================================== main ================================== */
 
 int main(void)
@@ -1016,6 +1139,7 @@ int main(void)
     test_input_bootargs();
     test_spmi_and_keys();
     test_firmware();
+    test_nvt_download();
 
     if (g_failures) {
         printf("FAILED %d of %d checks\n", g_failures, g_checks);
