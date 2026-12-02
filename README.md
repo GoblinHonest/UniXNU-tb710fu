@@ -95,6 +95,7 @@ python3 scripts/check-gop-display-layout.py
 
 ## Credits & References
 
+- [Same-board peripheral measurements from progt](docs/PROGT_PERIPHERALS.md) — PL93 macOS observations, reproducible host tests and Ubuntu hardware measurements for peripheral bring-up.
 - **[UniXNU](https://github.com/UniXNU/UniXNU)** — Core Darwin/XNU ARM64e framework, `GopFramebuffer`, `AppleKeyStoreState`, `SoftwareAES`, and `NativeMetal` architecture.
 - **[caihong (OPD2404 / SM8650)](https://github.com/UniXNU/UniXNU)** — Reference SM8650 QUP1 clock voting, absolute desktop pointer HID, and display power-management patterns.
 - **[fakerUZI/tb710fu-macos](https://github.com/fakerUZI/tb710fu-macos)** — TB710FU hardware-verified GENI SPI polling and 108-byte Novatek NT36532 point-report decoding patches (`patches/touch-input/0001-touch-spi-and-point-reports.patch`), and GENI I2C backlight diagnostics.
