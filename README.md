@@ -1,4 +1,4 @@
-﻿# TB710FU · Native macOS 27.3 on Lenovo Xiaoxin Pad Pro GT
+# TB710FU · Native macOS 27.3 on Lenovo Xiaoxin Pad Pro GT
 
 Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) device port bringing native **macOS 27.3 (`26C5035r`, arm64e)** to the **Lenovo Xiaoxin Pad Pro GT (`TB710FU`, Qualcomm Snapdragon 8 Gen 3 / `SM8650Q-AB` 6-core)** — booting directly from internal UFS APFS into a hardware-accelerated **Adreno 750 NativeMetal** desktop (`WindowServer`, `Dock`, `Finder`, `ControlCenter`, `WallpaperAerials`, zero Vulkan / zero Turnip).
 
@@ -67,8 +67,10 @@ Every status below reflects **actual on-device hardware verification** on TB710F
 
 All macOS arm64e builds run on GitHub `macos-26` runners (Xcode 26.6, Python 3.13) without committing any Apple binaries, IPSW members, credentials, or signing keys:
 
-1. **`macos-kernel.yml`** — Builds the native arm64e XNU kernel and all TB710FU static driver archives (`libTb710fuCdcLog.a`, `libTb710fuSourceStorage.a`, `libTb710fuMacos27Services.a`, `libTb710fuGopDisplay.a`, `libTb710fuA750.a`, `libTb710fuPower.a`, `libTb710fuAdsp.a`, `libTb710fuInput.a`).
-2. **`macos-prelink.yml`** — Consumes a `native_run_id` and runs official `XnuPrelink` against macOS 27.3 (`26C5035r`) to produce the bootable prelinked `kernel.macho` (~143 MB).
+1. **`macos-kernel.yml`** — Builds the native arm64e XNU kernel and all TB710FU static driver archives (`libTb710fuCdcLog.a`, `libTb710fuSourceStorage.a`, `libTb710fuMacos27Services.a`, `libTb710fuGopDisplay.a`, `libTb710fuA750.a`, `libTb710fuPower.a`, `libTb710fuAdsp.a`, `libTb710fuInput.a`, `libTb710fuWifi.a`, `libTb710fuBt.a`).
+   - **Dispatch with `stage: prelink` to get the bootable kernel in one run.** The native compile step has no `stage` condition, so `stage: prelink` still builds every archive and then continues through prelink and the production DarwinBoot parser. Only `stage: native` (the default) stops after the native link.
+   - Use `stage: prelink` unless a native-only compile check is specifically wanted; the two-dispatch route (`stage: native` then `macos-prelink.yml` with that run's id) costs an extra queue and an extra runner minute.
+2. **`macos-prelink.yml`** — Consumes a `native_run_id` and runs official `XnuPrelink` against macOS 27.3 (`26C5035r`) to produce the bootable prelinked `kernel.macho` (~143 MB). Needed only to prelink an *existing* native run, for example one built before the current commit.
 3. **`macos-gpu-addon.yml`** — Builds the zero-Vulkan L3 `NativeMetal` Metal bundle (`AGXMetalA750.bundle` / `gpuaddon.bin`) and trustcache.
 4. **`macos-userdata.yml`** — Builds a clean APFS `data.dbr` seed image with optional local user auto-login provisioning.
 5. **`uefi-firmware.yml`** — Builds the reviewed 3 MiB TB710FU UEFI FD image (`firmware/overlay`).
