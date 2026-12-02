@@ -34,7 +34,7 @@ diff --git a/NativeUfs.cpp b/NativeUfs.cpp
 index 44c9a0f..c1906a1 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
-@@ -324,25 +324,87 @@ static bool dpuTlbFlush (uintptr_t cb)
+@@ -324,25 +324,79 @@ static bool dpuTlbFlush (uintptr_t cb)
  static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t oldSctlr)
  {
    (void) smmu;
@@ -121,14 +121,6 @@ index 44c9a0f..c1906a1 100644
    dpuClean (l1, bytes);
    const uint32_t old[5] = {read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x10), read32 (cb, 0x30), read32 (cb, 0x38)};
    gDpuLiveCb = cb;
-+  // The tables are built and the SMMU now describes the compositor's window, which is what bit 31
-+  // advertises. Nothing used to set it: the only writers in this file are the two failure paths
-+  // above, so native_ufs_dpu_state stayed 0x00000000 on success and every reader that gates on
-+  // (state >> 31) concluded the DPU had never been armed. GopDisplaySupport's startDirect() is one
-+  // such reader: v30 logged "direct refused ... armed=0 dpu_state=00000000" with map=1 state=1
-+  // primary=1, i.e. the symbol resolved and every other precondition held. Publish the bit only
-+  // here, after both failure paths have returned, so a failed bring-up still cannot arm the DPU.
-+  native_ufs_dpu_state |= 0x80000000U;
 @@ -1191,12 +1245,16 @@ static bool hostBringUp (const char **why)
      }
      native_ufs_extra_stream = 0x80000000U | extraReport[0];
