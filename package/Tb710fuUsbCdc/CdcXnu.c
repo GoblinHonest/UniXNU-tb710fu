@@ -72,12 +72,15 @@ extern void tb710fu_a750_report(void)
     __attribute__((weak_import));
 extern void tb710fu_backlight_report(void)
     __attribute__((weak_import));
-/* ShengUfs publishes the status of the display bank's SMMU mapping, which is what gates
- * NativeLegacyDisplay's startDirect(): bit 31 set means the DPU tables were built and the
- * display may scan the surface itself. Without that bit dpu-scanout stays inert and every
- * frame goes through the CPU copy, so the value is worth one line of the boot log. It is
- * weak_import because the USB archive must still link when that driver is not built in. */
-extern volatile uint32_t native_ufs_dpu_state
+/* ShengUfs's read-only survey of the display's SMMU bank (boot-arg sheng-dpu=2) fills
+ * native_ufs_dpu_smmu[] with exactly the values NativeLegacyDisplay::startDirect() gates on:
+ * [4] is the stream-match match for 0x1c00 (group | bank << 16, all ones when nothing matched),
+ * [6] its S2CR, [7] its CBAR, [9] its SCTLR, [0] the IDR summary (banks in bits 16..23). Reading
+ * them needs no SMMU write, so the address that fails a gate can be identified before anything
+ * is switched on. native_ufs_dpu_state only moves when the tables are actually built, which is
+ * the write path that took the kernel down, so the array is the safer thing to look at.
+ * weak_import: the USB archive has to link whether or not that driver is built in. */
+extern volatile uint32_t native_ufs_dpu_smmu[24]
     __attribute__((weak_import));
 extern bool tb710fu_backlight_power(bool on)
     __attribute__((weak_import));
@@ -1687,11 +1690,30 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
            "common0=%08x ctl2=%08x\n",
            gReport.phy[0], gReport.phy[1], gReport.phy[2], gReport.phy[3],
            gReport.phy[4], gReport.phy[5]);
+    cdc_log("TB710FU CDC: power rails=%02x repeater=%02x spmi-apid=%u\n",
+            gReport.power_flags, gReport.repeater_status, gReport.spmi_apid);
     /* weak_import resolves to address 0 when the driver that defines the symbol is not linked
      * in, so the address, not the value, says whether the datum exists. */
-    const uint32_t dpuState = (&native_ufs_dpu_state) ? (uint32_t)native_ufs_dpu_state : 0xffffffffu;
-    cdc_log("TB710FU CDC: power rails=%02x repeater=%02x spmi-apid=%u dpu-state=%08x\n",
-            gReport.power_flags, gReport.repeater_status, gReport.spmi_apid, dpuState);
+    if (&native_ufs_dpu_smmu) {
+        const uint32_t idr = native_ufs_dpu_smmu[0], found = native_ufs_dpu_smmu[4];
+        cdc_log("TB710FU CDC: dpu idr=%08x found=%08x s2cr=%08x cbar=%08x sctlr=%08x "
+                "ttbr0=%08x tcr=%08x\n",
+                idr, found, native_ufs_dpu_smmu[6], native_ufs_dpu_smmu[7],
+                native_ufs_dpu_smmu[9], native_ufs_dpu_smmu[10], native_ufs_dpu_smmu[12]);
+        /* Reproduce startDirect()'s five gates from the surveyed words so the log names the one
+         * that failed instead of leaving it to be re-derived. */
+        const uint32_t banks = (idr >> 16) & 0xff, bank = found >> 16;
+        cdc_log("TB710FU CDC: dpu gates sheng-dpu=%u bank=%u/%u found-ok=%u s2cr-type=%u "
+                "sctlr-off=%u cbar-type=%u\n",
+                (unsigned)(idr >> 31),
+                (unsigned)bank, (unsigned)banks,
+                (unsigned)(found != 0xffffffffU),
+                (unsigned)((native_ufs_dpu_smmu[6] >> 16) & 3),
+                (unsigned)((native_ufs_dpu_smmu[9] & 1) == 0),
+                (unsigned)((native_ufs_dpu_smmu[7] >> 16) & 3));
+    } else {
+        cdc_log("TB710FU CDC: dpu survey unavailable (ShengUfs not linked)\n");
+    }
     cdc_log("TB710FU CDC: bcm flags=%02x cn0=%08x sn2=%08x acv=%08x mc0=%08x\n",
             gReport.bcm_flags, gReport.bcm_values[0], gReport.bcm_values[1],
             gReport.bcm_values[2], gReport.bcm_values[3]);
