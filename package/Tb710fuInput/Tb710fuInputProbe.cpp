@@ -114,11 +114,13 @@ inline void wr32(const Region &region, uint32_t offset, uint32_t value)
 
 Region gSe;
 Region gWrap;
+Region gSpiPins;
 Region gSpmiCore;
 Region gSpmiObs;
 Region gSpmiCnfg;
 Region gQupVote;
 IOLock *gQupVoteLock = nullptr;
+bool gUseGpioSpi = false;
 
 struct tb710fu_geni_spi gGeni;
 struct tb710fu_nvt_chip gChip;
@@ -266,10 +268,82 @@ void spmi_barrier(void *)
     tb710fu_mmio_fence();
 }
 
-/* ---- NT36532 bus callback: one GENI SPI transaction, mode 0, CS0 ---- */
+/* ---- NT36532 bus callback: GENI SPI FIFO or TLMM GPIO bit-bang SPI Mode 0 ---- */
+
+inline void gpio_spi_pin(unsigned pinIdx, bool high)
+{
+    wr32(gSpiPins, pinIdx * TB710FU_TLMM_GPIO_STRIDE + 4u, high ? 2u : 0u);
+}
+
+inline void gpio_spi_half_period(void)
+{
+    uint64_t start = 0, now = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(start));
+    do {
+        __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(now));
+    } while ((now - start) < 6ull);
+}
+
+void touch_setup_pins_geni(void)
+{
+    if (!gSpiPins.va) return;
+    /* sm8650.dtsi qup_spi4_data_clk + qup_spi4_cs: func=1 (qup1_se4), 6 mA (2<<6), bias-disable */
+    const uint32_t cfg = (TB710FU_FUNC_QUP1_SE4 << TB710FU_TLMM_MUX_SHIFT) | (2u << 6);
+    for (unsigned i = 0; i < 4u; ++i) {
+        wr32(gSpiPins, i * TB710FU_TLMM_GPIO_STRIDE, cfg);
+    }
+    TB710FU_LOG("touch: muxed pins 48..51 -> qup1_se4 (%04x/%04x/%04x/%04x)\n",
+                rd32(gSpiPins, 0u), rd32(gSpiPins, 0x1000u),
+                rd32(gSpiPins, 0x2000u), rd32(gSpiPins, 0x3000u));
+}
+
+void touch_setup_pins_gpio(void)
+{
+    if (!gSpiPins.va) return;
+    /* GPIO mode 0 bit-bang: MISO(0)=input 6mA, MOSI(1)/CLK(2)/CS(3)=output 6mA, CS idle HIGH */
+    wr32(gSpiPins, 0u * TB710FU_TLMM_GPIO_STRIDE, (2u << 6));
+    gpio_spi_pin(3u, true);
+    gpio_spi_pin(2u, false);
+    gpio_spi_pin(1u, false);
+    const uint32_t outCfg = (2u << 6) | (1u << 9);
+    wr32(gSpiPins, 3u * TB710FU_TLMM_GPIO_STRIDE, outCfg);
+    wr32(gSpiPins, 2u * TB710FU_TLMM_GPIO_STRIDE, outCfg);
+    wr32(gSpiPins, 1u * TB710FU_TLMM_GPIO_STRIDE, outCfg);
+    gUseGpioSpi = true;
+    TB710FU_LOG("touch: switched pins 48..51 -> GPIO bit-bang SPI mode 0\n");
+}
+
+int gpio_spi_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
+{
+    if (!gSpiPins.va || !tx || len == 0u) return -1;
+    gpio_spi_pin(3u, false);
+    IODelay(1);
+    for (size_t n = 0; n < len; ++n) {
+        uint8_t inByte = 0u;
+        const uint8_t outByte = tx[n];
+        for (unsigned bit = 0; bit < 8u; ++bit) {
+            gpio_spi_pin(1u, (outByte & (0x80u >> bit)) != 0u);
+            gpio_spi_half_period();
+            gpio_spi_pin(2u, true);
+            gpio_spi_half_period();
+            if (rx) {
+                inByte = (uint8_t)((inByte << 1) | (rd32(gSpiPins, 4u) & 1u));
+            }
+            gpio_spi_pin(2u, false);
+        }
+        if (rx) rx[n] = inByte;
+    }
+    IODelay(1);
+    gpio_spi_pin(3u, true);
+    IODelay(1);
+    return 0;
+}
 
 int nvt_bus_xfer(void *, const uint8_t *tx, uint8_t *rx, size_t len)
 {
+    if (gUseGpioSpi) {
+        return gpio_spi_xfer(tx, rx, len);
+    }
     return tb710fu_geni_transfer(&gGeni, tx, rx, len, 0) == TB710FU_GENI_OK ? 0 : -1;
 }
 
@@ -685,22 +759,39 @@ bool touch_prepare(void)
         return false;
     }
 
+    if (!map_region(TB710FU_TLMM_BASE + TB710FU_GPIO_SPI_MISO * TB710FU_TLMM_GPIO_STRIDE,
+                    4u * TB710FU_TLMM_GPIO_STRIDE, gSpiPins)) {
+        TB710FU_LOG("touch: TLMM SPI pins window did not map\n");
+        return false;
+    }
     {
-        Region spiPins{};
-        if (map_region(TB710FU_TLMM_BASE + TB710FU_GPIO_SPI_MISO * TB710FU_TLMM_GPIO_STRIDE,
-                       4u * TB710FU_TLMM_GPIO_STRIDE, spiPins)) {
-            uint32_t p[4];
-            for (unsigned i = 0; i < 4u; ++i) {
-                p[i] = rd32(spiPins, i * TB710FU_TLMM_GPIO_STRIDE);
-            }
-            TB710FU_LOG("touch: TLMM pins 48..51=%04x/%04x/%04x/%04x (mux=%u/%u/%u/%u)\n",
-                        p[0], p[1], p[2], p[3],
-                        (p[0] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK,
-                        (p[1] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK,
-                        (p[2] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK,
-                        (p[3] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK);
-            spiPins.keep->release();
+        uint32_t p[4];
+        for (unsigned i = 0; i < 4u; ++i) {
+            p[i] = rd32(gSpiPins, i * TB710FU_TLMM_GPIO_STRIDE);
         }
+        TB710FU_LOG("touch: TLMM pins 48..51=%04x/%04x/%04x/%04x (mux=%u/%u/%u/%u)\n",
+                    p[0], p[1], p[2], p[3],
+                    (p[0] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK,
+                    (p[1] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK,
+                    (p[2] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK,
+                    (p[3] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK);
+    }
+    {
+        Region irqPin{}, rstPin{};
+        uint32_t irqCfg = 0, irqIo = 0, rstCfg = 0, rstIo = 0;
+        if (map_region(TB710FU_TLMM_BASE + TB710FU_GPIO_TS_IRQ * TB710FU_TLMM_GPIO_STRIDE,
+                       TB710FU_TLMM_GPIO_STRIDE, irqPin)) {
+            irqCfg = rd32(irqPin, 0u);
+            irqIo = rd32(irqPin, 4u);
+            irqPin.keep->release();
+        }
+        if (map_region(TB710FU_TLMM_BASE + TB710FU_GPIO_PANEL_RESET * TB710FU_TLMM_GPIO_STRIDE,
+                       TB710FU_TLMM_GPIO_STRIDE, rstPin)) {
+            rstCfg = rd32(rstPin, 0u);
+            rstIo = rd32(rstPin, 4u);
+            rstPin.keep->release();
+        }
+        TB710FU_LOG("touch: TLMM irq162=%04x/%x rst133=%04x/%x\n", irqCfg, irqIo, rstCfg, rstIo);
     }
 
     if (!map_region(TB710FU_SE4_BASE, TB710FU_SE4_BYTES, gSe)) {
@@ -719,50 +810,59 @@ bool touch_prepare(void)
     gGeni.poll_only = gOptions.use_irq ? 0 : 1;
     gGeni.poll_limit = 200000u;
     gGeni.state = TB710FU_GENI_RESET;
+    gUseGpioSpi = false;
 
     {
-        int result = tb710fu_geni_read_info(&gGeni, gOptions.fuse_probe);
+        /* Always inspect IF_DISABLE now that SE4 GCC clocks are verified ON. */
+        int result = tb710fu_geni_read_info(&gGeni, 1);
 
-        /* A window that reads all-ones (or all-zero) is an SE the firmware has
-         * not clocked; reporting it as "no device" keeps stage 1 read-only. */
         if (result != TB710FU_GENI_OK) {
-            TB710FU_LOG("touch: SE4 identity failed (%d): window unclocked or not GENI\n",
-                        result);
-            return false;
+            TB710FU_LOG("touch: SE4 identity failed (%d): falling back to GPIO SPI\n", result);
+            gUseGpioSpi = true;
+            return true;
         }
     }
-    TB710FU_LOG("touch: SE4 geni-fw=0x%08x proto=%u qup-hw=0x%08x fifo=%u/%u status=0x%08x\n",
+    TB710FU_LOG("touch: SE4 geni-fw=0x%08x proto=%u qup-hw=0x%08x fifo=%u/%u status=0x%08x if_disable=0x%08x\n",
                 gGeni.info.fw_revision, gGeni.info.protocol, gGeni.info.qup_hw_version,
-                gGeni.info.tx_fifo_depth, gGeni.info.fifo_width_bits, gGeni.info.geni_status);
-    if (gGeni.info.fuse_probed) {
-        TB710FU_LOG("touch: fuse probe if_disable=0x%08x fifo_disabled=%u\n",
-                    gGeni.info.if_disable, gGeni.info.fifo_disabled);
+                gGeni.info.tx_fifo_depth, gGeni.info.fifo_width_bits, gGeni.info.geni_status,
+                gGeni.info.if_disable);
+    if (gGeni.info.fifo_disabled) {
+        TB710FU_LOG("touch: SE4 FIFO disabled by hardware; selecting GPIO bit-bang SPI\n");
+        gUseGpioSpi = true;
     }
     return true;
 }
 
 bool touch_engine(void)
 {
+    if (gUseGpioSpi) {
+        touch_setup_pins_gpio();
+        return true;
+    }
+    touch_setup_pins_geni();
     int result = tb710fu_geni_init(&gGeni);
 
     if (result != TB710FU_GENI_OK) {
-        TB710FU_LOG("touch: GENI init failed (%d) state=%s\n", result,
-                    tb710fu_geni_state_name(gGeni.state));
-        return false;
+        TB710FU_LOG("touch: GENI init failed (%d) state=%s; falling back to GPIO SPI\n",
+                    result, tb710fu_geni_state_name(gGeni.state));
+        touch_setup_pins_gpio();
+        return true;
     }
     /* Start in SPI mode 0 (CPOL=0, CPHA=0) as NT36532 DTS declares; touch_start()
-     * also retries mode 3 if identification does not answer in mode 0. */
+     * also retries mode 3 and GPIO bit-bang SPI if identification does not answer. */
     result = tb710fu_geni_setup(&gGeni, 0u, TB710FU_TS_CS);
     if (result != TB710FU_GENI_OK) {
-        TB710FU_LOG("touch: GENI setup failed (%d)\n", result);
-        return false;
+        TB710FU_LOG("touch: GENI setup failed (%d); falling back to GPIO SPI\n", result);
+        touch_setup_pins_gpio();
+        return true;
     }
     /* The SE parent is the 19.2 MHz TCXO: 9.6 MHz divides it by two exactly,
      * and unlike GPLL0 it is guaranteed on for a QUP the firmware handed over. */
     result = tb710fu_geni_set_clock(&gGeni, TB710FU_TOUCH_SPI_HZ, 19200000u, 0u);
     if (result != TB710FU_GENI_OK) {
-        TB710FU_LOG("touch: clock programming failed (%d)\n", result);
-        return false;
+        TB710FU_LOG("touch: clock programming failed (%d); falling back to GPIO SPI\n", result);
+        touch_setup_pins_gpio();
+        return true;
     }
     TB710FU_LOG("touch: engine idle, spi=%u Hz\n", gGeni.cur_speed_hz);
     return true;
@@ -848,7 +948,7 @@ void touch_loop(void)
             __atomic_store_n(&gTouchErrors, errors, __ATOMIC_RELAXED);
             if (errors == 1u || (errors % 100u) == 0u)
                 TB710FU_LOG("touch: point report read failed (%u)\n", errors);
-            (void)tb710fu_geni_recover(&gGeni);
+            if (!gUseGpioSpi) (void)tb710fu_geni_recover(&gGeni);
             IOSleep(20);
             continue;
         }
@@ -964,7 +1064,7 @@ void touch_start(void)
     struct tb710fu_nvt_bus bus;
 
     bus.xfer = nvt_bus_xfer;
-    bus.delay_ms = nullptr;
+    bus.delay_ms = [](void *, unsigned ms) { IOSleep(ms); };
     bus.ctx = nullptr;
     if (tb710fu_nvt_chip_init(&gChip, &bus, gBuf->scratch, sizeof(gBuf->scratch), gBuf->rx, sizeof(gBuf->rx)) !=
         TB710FU_NVT_OK) {
@@ -972,21 +1072,37 @@ void touch_start(void)
         return;
     }
     unsigned activeMode = 0u;
-    if (tb710fu_nvt_identify(&gChip, 0) != TB710FU_NVT_OK) {
-        TB710FU_LOG("touch: mode 0 id mismatch (%02x %02x %02x %02x %02x %02x), retrying mode 3\n",
+    bool identified = (tb710fu_nvt_identify(&gChip, 0) == TB710FU_NVT_OK);
+    if (!identified && !gUseGpioSpi) {
+        TB710FU_LOG("touch: geni mode 0 id mismatch (%02x %02x %02x %02x %02x %02x), retrying mode 3\n",
                     gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3], gChip.id[4], gChip.id[5]);
         activeMode = TB710FU_SPI_MODE_CPOL | TB710FU_SPI_MODE_CPHA;
         (void)tb710fu_geni_setup(&gGeni, activeMode, TB710FU_TS_CS);
-        if (tb710fu_nvt_identify(&gChip, 0) != TB710FU_NVT_OK) {
-            TB710FU_LOG("touch: NT36532 did not answer at 0x%06x (id %02x %02x %02x %02x %02x %02x)\n",
-                        TB710FU_NVT_CHIP_VER_TRIM, gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3],
-                        gChip.id[4], gChip.id[5]);
-            return;
-        }
+        identified = (tb710fu_nvt_identify(&gChip, 0) == TB710FU_NVT_OK);
     }
-    __atomic_store_n(&gTouchSpiMode, activeMode ? 3u : 0u, __ATOMIC_RELAXED);
-    TB710FU_LOG("touch: NT36532 mode=%u id %02x %02x %02x %02x %02x %02x buffer=0x%06x\n",
-                activeMode ? 3u : 0u, gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3],
+    if (!identified && !gUseGpioSpi) {
+        TB710FU_LOG("touch: geni mode 3 id mismatch (%02x %02x %02x %02x %02x %02x), trying GPIO SPI mode 0\n",
+                    gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3], gChip.id[4], gChip.id[5]);
+        activeMode = 0u;
+        touch_setup_pins_gpio();
+        identified = (tb710fu_nvt_identify(&gChip, 0) == TB710FU_NVT_OK);
+    }
+    if (!identified) {
+        TB710FU_LOG("touch: app-mode id mismatch (%02x %02x %02x %02x %02x %02x), trying bootloader-style identify\n",
+                    gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3], gChip.id[4], gChip.id[5]);
+        identified = (tb710fu_nvt_identify(&gChip, 1) == TB710FU_NVT_OK);
+    }
+    if (!identified) {
+        TB710FU_LOG("touch: NT36532 did not answer at 0x%06x via %s (id %02x %02x %02x %02x %02x %02x)\n",
+                    TB710FU_NVT_CHIP_VER_TRIM, gUseGpioSpi ? "gpio" : "geni",
+                    gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3],
+                    gChip.id[4], gChip.id[5]);
+        return;
+    }
+    __atomic_store_n(&gTouchSpiMode, (gUseGpioSpi ? 10u : 0u) + (activeMode ? 3u : 0u), __ATOMIC_RELAXED);
+    TB710FU_LOG("touch: NT36532 via %s mode=%u id %02x %02x %02x %02x %02x %02x buffer=0x%06x\n",
+                gUseGpioSpi ? "gpio" : "geni", activeMode ? 3u : 0u,
+                gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3],
                 gChip.id[4], gChip.id[5], gChip.event_buf);
 
     if (!ensure_hid_family()) return;

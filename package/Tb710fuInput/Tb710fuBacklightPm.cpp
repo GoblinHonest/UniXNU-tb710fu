@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // TB710FU dual Silergy SY7758 backlight power/brightness control over QUP1 SE6 (i2c6 @ 0xa98000,
-// master) and SE2 (i2c2 @ 0xa88000, slave), both at 7-bit I2C address 0x2e.
+// master, GPIO 56 SDA / 57 SCL) and SE2 (i2c2 @ 0xa88000, slave, GPIO 40 SDA / 41 SCL),
+// both at 7-bit I2C address 0x2e.
 //
 // Hardware provenance:
 //   - sm8650-lenovo-tb710fu.dts: &i2c6 backlight@2e ("silergy,sy7758-master"),
 //     &i2c2 backlight@2e ("silergy,sy7758-salve").
-//   - SM8650 GCC QUP1 vote register 0x152008: wrapper common bits 21:18 (0xf << 18),
-//     SE6 bit 28 (CBCR 0x11862c), SE2 bit 24 (CBCR 0x118274).
-//   - Polled GENI I2C with save/restore of all 11 engine registers and masked external IRQ,
-//     following the proven SM8650 handoff pattern.
+//   - sm8650.dtsi: qup_i2c6_data_clk = gpio56 (SDA), gpio57 (SCL);
+//     qup_i2c2_data_clk = gpio40 (SDA), gpio41 (SCL).
+//   - Stage 4B v7 hardware log proved GENI_IF_DISABLE=0x1 (FIFO_IF_DISABLE) on both SE6 & SE2.
+//     When FIFO is disabled, this driver uses true open-drain TLMM GPIO bit-bang I2C (~100 kHz)
+//     and restores the original TLMM pin configs after every transfer.
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -76,16 +78,211 @@ constexpr unsigned kSavedRegs[] = {
 };
 
 struct I2cBus {
+    bool useGpio;
+    /* GENI FIFO path */
     GeniI2c i2c;
     BlRegion reg;
     uint32_t saved[11];
     bool configured;
+    /* Open-drain TLMM GPIO bit-bang path (offset 0 = SDA, offset 0x1000 = SCL) */
+    BlRegion pins;
+    uint32_t savedPinCfg[2];
+    uint32_t savedPinOut[2];
+    bool pinsSaved;
     uint32_t failure;
     uint32_t irq;
 };
 
 static_assert(sizeof(I2cBus::saved) == sizeof(kSavedRegs), "GENI I2C saved register count");
 
+/* ---- True open-drain TLMM GPIO I2C (SM8650: +0x0 CFG, +0x4 IN_OUT) ---- */
+constexpr uint32_t kTlmmOeBit = (1u << 9);
+constexpr uint32_t kTlmmPullUp = 3u;
+constexpr uint32_t kTlmmOpenDrainHigh = kTlmmPullUp;             /* func=0, OE=0, pull-up */
+constexpr uint32_t kTlmmDriveLow = kTlmmOeBit;                   /* func=0, OE=1, 2mA, no-pull */
+
+inline void bb_sda_low(const I2cBus &b)
+{
+    wr32(b.pins, 0x0004u, 0u);
+    wr32(b.pins, 0x0000u, kTlmmDriveLow);
+}
+
+inline void bb_sda_high(const I2cBus &b)
+{
+    wr32(b.pins, 0x0000u, kTlmmOpenDrainHigh);
+}
+
+inline bool bb_sda_in(const I2cBus &b)
+{
+    return (rd32(b.pins, 0x0004u) & 1u) != 0u;
+}
+
+inline void bb_scl_low(const I2cBus &b)
+{
+    wr32(b.pins, 0x1004u, 0u);
+    wr32(b.pins, 0x1000u, kTlmmDriveLow);
+}
+
+inline bool bb_scl_high(const I2cBus &b)
+{
+    wr32(b.pins, 0x1000u, kTlmmOpenDrainHigh);
+    for (unsigned i = 0; i < 200u; ++i) {
+        if ((rd32(b.pins, 0x1004u) & 1u) != 0u) return true;
+        IODelay(1);
+    }
+    return false;
+}
+
+bool bb_prepare(I2cBus &b, uint64_t pinBase, uint32_t pinCfgOut[2])
+{
+    if (!map_bl_region(pinBase, 0x2000u, b.pins)) return false;
+    b.savedPinCfg[0] = rd32(b.pins, 0x0000u);
+    b.savedPinOut[0] = rd32(b.pins, 0x0004u);
+    b.savedPinCfg[1] = rd32(b.pins, 0x1000u);
+    b.savedPinOut[1] = rd32(b.pins, 0x1004u);
+    pinCfgOut[0] = b.savedPinCfg[0];
+    pinCfgOut[1] = b.savedPinCfg[1];
+    if (b.savedPinCfg[0] == UINT32_MAX || b.savedPinCfg[1] == UINT32_MAX) {
+        unmap_bl_region(b.pins);
+        return false;
+    }
+    b.pinsSaved = true;
+    bb_sda_high(b);
+    (void)bb_scl_high(b);
+    IODelay(5);
+    /* Recover bus if SDA is stuck low from an interrupted transaction. */
+    for (unsigned i = 0; i < 9u && !bb_sda_in(b); ++i) {
+        bb_scl_low(b);
+        IODelay(5);
+        (void)bb_scl_high(b);
+        IODelay(5);
+    }
+    b.useGpio = true;
+    return true;
+}
+
+void bb_release(I2cBus &b)
+{
+    if (!b.pinsSaved) return;
+    bb_sda_high(b);
+    (void)bb_scl_high(b);
+    IODelay(5);
+    wr32(b.pins, 0x0004u, b.savedPinOut[0] & 2u);
+    wr32(b.pins, 0x1004u, b.savedPinOut[1] & 2u);
+    wr32(b.pins, 0x0000u, b.savedPinCfg[0]);
+    wr32(b.pins, 0x1000u, b.savedPinCfg[1]);
+    b.pinsSaved = false;
+    unmap_bl_region(b.pins);
+}
+
+bool bb_start(const I2cBus &b)
+{
+    bb_sda_high(b);
+    if (!bb_scl_high(b)) return false;
+    IODelay(5);
+    bb_sda_low(b);
+    IODelay(5);
+    bb_scl_low(b);
+    IODelay(5);
+    return true;
+}
+
+void bb_stop(const I2cBus &b)
+{
+    bb_sda_low(b);
+    IODelay(5);
+    (void)bb_scl_high(b);
+    IODelay(5);
+    bb_sda_high(b);
+    IODelay(5);
+}
+
+bool bb_write_byte(const I2cBus &b, uint8_t byte)
+{
+    for (unsigned bit = 0; bit < 8u; ++bit) {
+        if (byte & (0x80u >> bit)) bb_sda_high(b);
+        else bb_sda_low(b);
+        IODelay(5);
+        if (!bb_scl_high(b)) return false;
+        IODelay(5);
+        bb_scl_low(b);
+        IODelay(2);
+    }
+    /* Read ACK bit (slave pulls SDA LOW). */
+    bb_sda_high(b);
+    IODelay(5);
+    if (!bb_scl_high(b)) return false;
+    IODelay(3);
+    const bool ack = !bb_sda_in(b);
+    IODelay(2);
+    bb_scl_low(b);
+    IODelay(5);
+    return ack;
+}
+
+bool bb_read_byte(const I2cBus &b, uint8_t &out, bool sendAck)
+{
+    uint8_t val = 0u;
+    bb_sda_high(b);
+    for (unsigned bit = 0; bit < 8u; ++bit) {
+        IODelay(5);
+        if (!bb_scl_high(b)) return false;
+        IODelay(3);
+        val = (uint8_t)((val << 1) | (bb_sda_in(b) ? 1u : 0u));
+        IODelay(2);
+        bb_scl_low(b);
+        IODelay(2);
+    }
+    if (sendAck) bb_sda_low(b);
+    else bb_sda_high(b);
+    IODelay(5);
+    if (!bb_scl_high(b)) return false;
+    IODelay(5);
+    bb_scl_low(b);
+    bb_sda_high(b);
+    IODelay(5);
+    out = val;
+    return true;
+}
+
+bool bb_xfer(I2cBus &b, uint8_t addr7, uint8_t reg, uint8_t &value, bool write)
+{
+    const uint8_t wrAddr = (uint8_t)(addr7 << 1);
+    const uint8_t rdAddr = (uint8_t)((addr7 << 1) | 1u);
+    if (!bb_start(b)) {
+        if (!b.failure) b.failure = 0x20001u | ((uint32_t)reg << 8);
+        return false;
+    }
+    if (!bb_write_byte(b, wrAddr)) {
+        bb_stop(b);
+        if (!b.failure) b.failure = 0x20002u | ((uint32_t)reg << 8);
+        return false;
+    }
+    if (!bb_write_byte(b, reg)) {
+        bb_stop(b);
+        if (!b.failure) b.failure = 0x20003u | ((uint32_t)reg << 8);
+        return false;
+    }
+    if (write) {
+        if (!bb_write_byte(b, value)) {
+            bb_stop(b);
+            if (!b.failure) b.failure = 0x30004u | ((uint32_t)reg << 8);
+            return false;
+        }
+        bb_stop(b);
+        return true;
+    }
+    /* Repeated start + read 1 byte + NACK + stop */
+    if (!bb_start(b) || !bb_write_byte(b, rdAddr) || !bb_read_byte(b, value, false)) {
+        bb_stop(b);
+        if (!b.failure) b.failure = 0x20005u | ((uint32_t)reg << 8);
+        return false;
+    }
+    bb_stop(b);
+    return true;
+}
+
+/* ---- GENI FIFO I2C path (used if FIFO_IF_DISABLE == 0) ---- */
 uint32_t bus_read(void *ctx, uint32_t offset)
 {
     return rd32(static_cast<I2cBus *>(ctx)->reg, offset);
@@ -98,7 +295,7 @@ void bus_write_poll(void *ctx, uint32_t offset, uint32_t value)
     wr32(bus->reg, offset, filtered);
 }
 
-bool bus_prepare(I2cBus &bus)
+bool bus_prepare_geni(I2cBus &bus)
 {
     for (unsigned i = 0; i < 11u; ++i) {
         bus.saved[i] = rd32(bus.reg, kSavedRegs[i]);
@@ -111,6 +308,10 @@ bool bus_prepare(I2cBus &bus)
 
 void bus_release(I2cBus &bus)
 {
+    if (bus.useGpio) {
+        bb_release(bus);
+        return;
+    }
     if (!bus.configured) return;
     for (unsigned i = 0; i < 11u; ++i) {
         wr32(bus.reg, kSavedRegs[i], bus.saved[i]);
@@ -120,6 +321,9 @@ void bus_release(I2cBus &bus)
 
 bool bus_xfer(I2cBus &bus, uint8_t reg, uint8_t &value, bool write)
 {
+    if (bus.useGpio) {
+        return bb_xfer(bus, TB710FU_SY7758_ADDRESS, reg, value, write);
+    }
     if (rd32(bus.reg, 0x40u) & 0x1001u) return false;
     const int rc = write ? geni_i2c_start_write(&bus.i2c, reg, value)
                          : geni_i2c_start_read(&bus.i2c, reg);
@@ -145,13 +349,15 @@ bool bus_xfer(I2cBus &bus, uint8_t reg, uint8_t &value, bool write)
 
 struct EngineState {
     uint64_t phys;
+    uint64_t pinBase;
     uint32_t seNum;
-    uint32_t voteBit;
     uint32_t cbcrOff;
     uint32_t branch;
     uint32_t fw, ifDis, clk, scl, status, dma, tx, rx, gsi;
+    uint32_t pins[2];
     uint32_t failure, irq;
     bool present;
+    bool usedGpio;
     bool is12Bit;
     uint8_t devId;
     uint8_t devCtl;
@@ -174,10 +380,10 @@ uint32_t gBlVoteHeld = 0u;
 uint32_t gBlVoteAfter = 0u;
 
 EngineState gEngines[2] = {
-    {TB710FU_I2C6_BASE, 6u, TB710FU_GCC_SE6_VOTE_MASK, 0x62Cu, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-     false, true, 0, 0, 0, false, 0, 0},
-    {TB710FU_I2C2_BASE, 2u, TB710FU_GCC_SE2_VOTE_MASK, 0x274u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-     false, true, 0, 0, 0, false, 0, 0},
+    {TB710FU_I2C6_BASE, UINT64_C(0x0F138000), 6u, 0x62Cu, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     {0, 0}, 0, 0, false, false, true, 0, 0, 0, false, 0, 0},
+    {TB710FU_I2C2_BASE, UINT64_C(0x0F128000), 2u, 0x274u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     {0, 0}, 0, 0, false, false, true, 0, 0, 0, false, 0, 0},
 };
 
 IOLock *ensure_bl_lock(void)
@@ -239,50 +445,43 @@ int run_backlight_op(BlOp op, uint32_t reqLevel)
                             TB710FU_GCC_SE2_VOTE_MASK;
     const uint32_t before = tb710fu_qup1_vote_update(wanted, wanted);
     gBlVoteBefore = before;
-    if (before == UINT32_MAX) {
-        unmap_bl_region(wrapper);
-        unmap_bl_region(branches);
-        return -19;
-    }
-    const uint32_t added = wanted & ~before;
-    gBlVoteHeld = before | wanted;
+    const uint32_t added = (before != UINT32_MAX) ? (wanted & ~before) : 0u;
+    gBlVoteHeld = (before != UINT32_MAX) ? (before | wanted) : UINT32_MAX;
 
-    /* Wait up to 25 ms for QUP1 wrapper clocks and at least SE6 (master). */
     bool wrapOk = false;
     bool seReady[2] = {false, false};
-    const uint32_t wrapOffs[4] = {0x154u, 0x144u, 0x13Cu, 0x140u};
-    for (unsigned retry = 0; retry < 25u; ++retry) {
-        wrapOk = true;
-        for (unsigned i = 0; i < 4u; ++i) {
-            const uint32_t v = rd32(wrapper, wrapOffs[i]);
-            const bool hwGate = (i >= 2u) && ((v & 2u) != 0u);
-            if (v == UINT32_MAX || ((v & TB710FU_GCC_BRANCH_OFF) && !hwGate)) wrapOk = false;
+    if (before != UINT32_MAX) {
+        const uint32_t wrapOffs[4] = {0x154u, 0x144u, 0x13Cu, 0x140u};
+        for (unsigned retry = 0; retry < 25u; ++retry) {
+            wrapOk = true;
+            for (unsigned i = 0; i < 4u; ++i) {
+                const uint32_t v = rd32(wrapper, wrapOffs[i]);
+                const bool hwGate = (i >= 2u) && ((v & 2u) != 0u);
+                if (v == UINT32_MAX || ((v & TB710FU_GCC_BRANCH_OFF) && !hwGate)) wrapOk = false;
+            }
+            for (unsigned i = 0; i < 2u; ++i) {
+                gEngines[i].branch = rd32(branches, gEngines[i].cbcrOff);
+                seReady[i] = (gEngines[i].branch != UINT32_MAX) &&
+                             ((gEngines[i].branch & TB710FU_GCC_BRANCH_OFF) == 0u);
+            }
+            if (wrapOk && seReady[0] && seReady[1]) break;
+            IODelay(1000);
         }
-        for (unsigned i = 0; i < 2u; ++i) {
-            gEngines[i].branch = rd32(branches, gEngines[i].cbcrOff);
-            seReady[i] = (gEngines[i].branch != UINT32_MAX) &&
-                         ((gEngines[i].branch & TB710FU_GCC_BRANCH_OFF) == 0u);
-        }
-        if (wrapOk && seReady[0] && seReady[1]) break;
-        IODelay(1000);
     }
 
-    int result = -110;
+    int result = 0;
     unsigned found = 0u;
     unsigned acted = 0u;
 
-    if (wrapOk && (seReady[0] || seReady[1])) {
-        result = 0;
-        for (unsigned i = 0; i < 2u; ++i) {
-            auto &e = gEngines[i];
-            if (!seReady[i]) continue;
-            if (op != kOpProbe && !e.present) continue;
+    for (unsigned i = 0; i < 2u; ++i) {
+        auto &e = gEngines[i];
+        if (op != kOpProbe && !e.present) continue;
 
-            I2cBus bus{};
-            if (!map_bl_region(e.phys, TB710FU_I2C_SE_BYTES, bus.reg)) {
-                result = -12;
-                continue;
-            }
+        I2cBus bus{};
+        bool busReady = false;
+        bool tryGeni = (wrapOk && seReady[i]);
+
+        if (tryGeni && map_bl_region(e.phys, TB710FU_I2C_SE_BYTES, bus.reg)) {
             e.fw = rd32(bus.reg, GENI_FW_REVISION);
             e.ifDis = rd32(bus.reg, GENI_IF_DISABLE);
             e.clk = rd32(bus.reg, GENI_CLK_CFG);
@@ -293,88 +492,103 @@ int run_backlight_op(BlOp op, uint32_t reqLevel)
             e.rx = rd32(bus.reg, GENI_RX_FIFO_STATUS);
             e.gsi = rd32(bus.reg, 0xE18u);
 
-            const bool engineOk = (((e.fw >> 8) & 0xFFu) == GENI_PROTO_I2C) &&
-                                  ((e.ifDis & 1u) == 0u) && ((e.clk & 1u) != 0u) &&
-                                  (e.scl != 0u) && ((e.status & 0x1001u) == 0u) &&
-                                  (e.dma == 0u) && (e.gsi == 0u) &&
-                                  (GENI_TX_FIFO_WORDS(e.tx) == 0u) &&
-                                  (GENI_RX_FIFO_WORDS(e.rx) == 0u);
+            const bool geniUsable = (((e.fw >> 8) & 0xFFu) == GENI_PROTO_I2C) &&
+                                    ((e.ifDis & 1u) == 0u) && ((e.clk & 1u) != 0u) &&
+                                    (e.scl != 0u) && ((e.status & 0x1001u) == 0u) &&
+                                    (e.dma == 0u) && (e.gsi == 0u) &&
+                                    (GENI_TX_FIFO_WORDS(e.tx) == 0u) &&
+                                    (GENI_RX_FIFO_WORDS(e.rx) == 0u);
+            if (geniUsable && bus_prepare_geni(bus)) {
+                busReady = true;
+                e.usedGpio = false;
+            }
+        }
 
-            if (engineOk && bus_prepare(bus)) {
-                if (op == kOpProbe) {
-                    uint8_t devId = 0, devCtl = 0, ledEn = 0;
-                    if (bus_xfer(bus, TB710FU_SY7758_REG_DEV_ID, devId, false) &&
-                        devId == TB710FU_SY7758_DEV_ID_VALUE &&
-                        bus_xfer(bus, TB710FU_SY7758_REG_DEV_CTL, devCtl, false)) {
-                        e.devId = devId;
-                        e.devCtl = devCtl;
-                        e.is12Bit = (tb710fu_backlight_mode_12bit(devCtl) != 0);
-                        if (bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, ledEn, false)) {
-                            e.savedLedEnable = ledEn;
-                            e.hasLedEnable = (ledEn != 0u);
-                        }
-                        uint32_t lvl = 0;
-                        if (read_sy7758_level(bus, e.is12Bit, lvl)) {
-                            e.curLevel = lvl;
-                            e.savedLevel = lvl ? lvl : (e.is12Bit ? 2048u : 128u);
-                            e.present = true;
-                            ++found;
-                        }
+        if (!busReady) {
+            /* TB710FU i2c6/i2c2 have FIFO_IF_DISABLE=1: fall back cleanly to open-drain
+             * TLMM GPIO bit-bang I2C on GPIO 56/57 (i2c6) and GPIO 40/41 (i2c2). */
+            unmap_bl_region(bus.reg);
+            if (bb_prepare(bus, e.pinBase, e.pins)) {
+                busReady = true;
+                e.usedGpio = true;
+            }
+        }
+
+        if (busReady) {
+            if (op == kOpProbe) {
+                uint8_t devId = 0, devCtl = 0, ledEn = 0;
+                if (bus_xfer(bus, TB710FU_SY7758_REG_DEV_ID, devId, false) &&
+                    devId == TB710FU_SY7758_DEV_ID_VALUE &&
+                    bus_xfer(bus, TB710FU_SY7758_REG_DEV_CTL, devCtl, false)) {
+                    e.devId = devId;
+                    e.devCtl = devCtl;
+                    e.is12Bit = (tb710fu_backlight_mode_12bit(devCtl) != 0);
+                    if (bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, ledEn, false)) {
+                        e.savedLedEnable = ledEn;
+                        e.hasLedEnable = (ledEn != 0u);
                     }
-                } else if (op == kOpPowerOff) {
-                    uint32_t cur = 0;
-                    if (read_sy7758_level(bus, e.is12Bit, cur) && cur > 0u) {
-                        e.savedLevel = cur;
+                    uint32_t lvl = 0;
+                    if (read_sy7758_level(bus, e.is12Bit, lvl)) {
+                        e.curLevel = lvl;
+                        e.savedLevel = lvl ? lvl : (e.is12Bit ? 2048u : 128u);
+                        e.present = true;
+                        ++found;
                     }
-                    bool ok = write_sy7758_level(bus, e.is12Bit, 0u);
-                    if (ok && e.hasLedEnable) {
-                        uint8_t zero = 0u;
-                        (void)bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, zero, true);
-                    }
-                    if (ok) {
-                        e.curLevel = 0u;
-                        ++acted;
-                    }
-                } else if (op == kOpPowerOn) {
-                    const uint32_t target = e.savedLevel ? e.savedLevel : (e.is12Bit ? 2048u : 128u);
+                }
+            } else if (op == kOpPowerOff) {
+                uint32_t cur = 0;
+                if (read_sy7758_level(bus, e.is12Bit, cur) && cur > 0u) {
+                    e.savedLevel = cur;
+                }
+                bool ok = write_sy7758_level(bus, e.is12Bit, 0u);
+                if (ok && e.hasLedEnable) {
+                    uint8_t zero = 0u;
+                    (void)bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, zero, true);
+                }
+                if (ok) {
+                    e.curLevel = 0u;
+                    ++acted;
+                }
+            } else if (op == kOpPowerOn) {
+                const uint32_t target = e.savedLevel ? e.savedLevel : (e.is12Bit ? 2048u : 128u);
+                if (e.hasLedEnable) {
+                    uint8_t en = e.savedLedEnable;
+                    (void)bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, en, true);
+                    IODelay(5000);
+                }
+                if (write_sy7758_level(bus, e.is12Bit, target)) {
+                    e.curLevel = target;
+                    ++acted;
+                }
+            } else if (op == kOpSetLevel) {
+                const uint32_t clamped = e.is12Bit
+                    ? tb710fu_backlight_clamp(reqLevel)
+                    : (reqLevel > 255u ? 255u : reqLevel);
+                if (clamped > 0u) {
+                    e.savedLevel = clamped;
                     if (e.hasLedEnable) {
                         uint8_t en = e.savedLedEnable;
                         (void)bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, en, true);
-                        IODelay(5000);
-                    }
-                    if (write_sy7758_level(bus, e.is12Bit, target)) {
-                        e.curLevel = target;
-                        ++acted;
-                    }
-                } else if (op == kOpSetLevel) {
-                    const uint32_t clamped = e.is12Bit
-                        ? tb710fu_backlight_clamp(reqLevel)
-                        : (reqLevel > 255u ? 255u : reqLevel);
-                    if (clamped > 0u) {
-                        e.savedLevel = clamped;
-                        if (e.hasLedEnable) {
-                            uint8_t en = e.savedLedEnable;
-                            (void)bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, en, true);
-                        }
-                    }
-                    if (write_sy7758_level(bus, e.is12Bit, clamped)) {
-                        e.curLevel = clamped;
-                        if (clamped == 0u && e.hasLedEnable) {
-                            uint8_t zero = 0u;
-                            (void)bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, zero, true);
-                        }
-                        ++acted;
                     }
                 }
-                e.failure = bus.failure;
-                e.irq = bus.irq;
-                bus_release(bus);
+                if (write_sy7758_level(bus, e.is12Bit, clamped)) {
+                    e.curLevel = clamped;
+                    if (clamped == 0u && e.hasLedEnable) {
+                        uint8_t zero = 0u;
+                        (void)bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, zero, true);
+                    }
+                    ++acted;
+                }
             }
-            unmap_bl_region(bus.reg);
+            e.failure = bus.failure;
+            e.irq = bus.irq;
+            bus_release(bus);
         }
-        if (op == kOpProbe && found == 0u) result = -19;
-        if (op != kOpProbe && acted == 0u) result = -5;
+        unmap_bl_region(bus.reg);
     }
+
+    if (op == kOpProbe && found == 0u) result = -19;
+    if (op != kOpProbe && acted == 0u) result = -5;
 
     if (added) {
         (void)tb710fu_qup1_vote_update(added, 0u);
@@ -404,10 +618,11 @@ extern "C" void tb710fu_backlight_init(void)
         gBlEnabled = (gBlLastResult == 0);
         for (unsigned i = 0; i < 2u; ++i) {
             const auto &e = gEngines[i];
-            BL_LOG("se=%u present=%u id=0x%02x ctl=0x%02x 12bit=%u led=0x%02x level=%u "
-                   "branch=0x%08x fw=0x%08x if=0x%x clk=0x%x scl=0x%x err=0x%x\n",
-                   e.seNum, e.present ? 1u : 0u, (unsigned)e.devId, (unsigned)e.devCtl,
-                   e.is12Bit ? 1u : 0u, (unsigned)e.savedLedEnable, e.curLevel,
+            BL_LOG("se=%u mode=%s present=%u id=0x%02x ctl=0x%02x 12bit=%u led=0x%02x level=%u "
+                   "pins=%x/%x branch=0x%08x fw=0x%08x if=0x%x clk=0x%x scl=0x%x err=0x%x\n",
+                   e.seNum, e.usedGpio ? "gpio" : "geni", e.present ? 1u : 0u,
+                   (unsigned)e.devId, (unsigned)e.devCtl, e.is12Bit ? 1u : 0u,
+                   (unsigned)e.savedLedEnable, e.curLevel, e.pins[0], e.pins[1],
                    e.branch, e.fw, e.ifDis, e.clk, e.scl, e.failure);
         }
         BL_LOG("probe rc=%d enabled=%u votes=%x/%x/%x\n",
@@ -422,7 +637,6 @@ extern "C" bool tb710fu_backlight_power(bool on)
     if (!lock) return false;
     IOLockLock(lock);
     if (!gBlProbed) {
-        /* Lazy probe if display PM fires before input_worker finishes its delay. */
         int enabled = 1;
         PE_parse_boot_argn("tb710fu-backlight", &enabled, sizeof(enabled));
         if (enabled != 0) {
@@ -494,10 +708,11 @@ extern "C" void tb710fu_backlight_report(void)
            gBlLastResult, gBlSleeps, gBlWakes, gBlSets, gBlVoteBefore, gBlVoteHeld, gBlVoteAfter);
     for (unsigned i = 0; i < 2u; ++i) {
         const auto &e = gEngines[i];
-        printf("TB710FU Backlight:   se=%u present=%u id=0x%02x ctl=0x%02x 12bit=%u led=0x%02x "
-               "cur=%u saved=%u branch=%x fw=%x if=%x clk=%x scl=%x st=%x err=%x irq=%x\n",
-               e.seNum, e.present ? 1u : 0u, (unsigned)e.devId, (unsigned)e.devCtl,
-               e.is12Bit ? 1u : 0u, (unsigned)e.savedLedEnable, e.curLevel, e.savedLevel,
-               e.branch, e.fw, e.ifDis, e.clk, e.scl, e.status, e.failure, e.irq);
+        printf("TB710FU Backlight:   se=%u mode=%s present=%u id=0x%02x ctl=0x%02x 12bit=%u "
+               "led=0x%02x cur=%u saved=%u pins=%x/%x branch=%x fw=%x if=%x clk=%x scl=%x err=%x\n",
+               e.seNum, e.usedGpio ? "gpio" : "geni", e.present ? 1u : 0u,
+               (unsigned)e.devId, (unsigned)e.devCtl, e.is12Bit ? 1u : 0u,
+               (unsigned)e.savedLedEnable, e.curLevel, e.savedLevel, e.pins[0], e.pins[1],
+               e.branch, e.fw, e.ifDis, e.clk, e.scl, e.failure);
     }
 }
