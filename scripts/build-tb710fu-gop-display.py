@@ -1008,9 +1008,16 @@ def main():
             raise SystemExit(f'IOService::{name} slot was not located in the owned vtable')
 
     generate_traits(output / 'GopDisplayTraits.h', abi, sorted(owned), ioservice)
+    # libTb710fuA750.a is force-loaded into the same kernel and defines the real
+    # native_adreno_fences()/native_adreno_fences_detail().  GopDisplaySupport.cpp
+    # guards its fallback stubs on XNU_TB710FU_A750, so the A750 side has to say
+    # so here; without it both archives carry a strong definition and the silent
+    # "first archive wins" resolution left the display reading a stub that always
+    # returns false (gpu8/direct/flips stuck at 0, every frame on the CPU copy).
+    a750_flags = ['-DXNU_TB710FU_A750=1']
     for source in (device / 'package/GopDisplayStart.cpp', device / 'package/GopDisplaySupport.cpp', output / 'GopDisplayTraits.cpp'):
         obj = output / (source.stem + '.o')
-        command = adapter.compile_command(cpp_record, source, obj, includes, [])
+        command = adapter.compile_command(cpp_record, source, obj, includes, a750_flags)
         command = ['--target=arm64e-apple-ios27.0' if v.startswith('--target=') else v for v in command]
         result = subprocess.run(command, cwd=cpp_record['directory'], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

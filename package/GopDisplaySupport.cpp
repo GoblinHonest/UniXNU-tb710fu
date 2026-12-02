@@ -1331,10 +1331,24 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t de
 }
 
 // Optional GPU/DPU weak_import hooks from NativeLegacyDisplay.cpp.
-// XNU static link requires definitions when Adreno/DPU providers are not linked;
-// returning false/0 cleanly keeps GopFramebuffer in GOP CPU-present scanout mode.
-// When XNU_TB710FU_A750=1 is enabled, NativeAdrenoPublish.cpp supplies the real
-// hardware fence and GPU trace symbols instead.
+//
+// The two fence hooks are the display's only way to learn that the GPU has
+// actually retired a frame: NativeLegacyDisplay's gpuWrote() asks them before
+// it hands a surface to the DPU direct-scanout path, and returns "not yet" on
+// false.  drivers/Adreno740/NativeAdrenoPublish.cpp defines the real pair, and
+// libTb710fuA750.a is force-loaded into the same kernel, so a strong stub here
+// would collide with it.  Both archives are -force_load'ed, which makes the
+// duplicate a silent "first archive wins" rather than a link error: this
+// archive is linked before the A750 one (board.toml lists gop-display ahead of
+// a750), so the stub used to win and every frame fell back to the CPU copy
+// (cpu8 growing, gpu8/direct/flips stuck at 0).  Guard the stubs on the same
+// XNU_TB710FU_A750 switch the A750 build defines instead of on a build that
+// never defined it.
+//
+// The trace hooks stay unconditional: NativeAdrenoPublish.cpp calls
+// native_gpu_trace_record() but nothing in libTb710fuA750.a defines either
+// hook, and drivers/Adreno740/HostKernelHooks.cpp (which carries the weak
+// empty bodies) is not part of that archive.
 #if !defined(XNU_TB710FU_A750) || !XNU_TB710FU_A750
 extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)
 {
@@ -1350,6 +1364,7 @@ extern "C" bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *
     (void)c;
     return false;
 }
+#endif /* !XNU_TB710FU_A750 */
 
 extern "C" int native_gpu_trace_enabled(void)
 {
@@ -1363,4 +1378,3 @@ extern "C" void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint
     (void)values;
     (void)count;
 }
-#endif /* !XNU_TB710FU_A750 */
