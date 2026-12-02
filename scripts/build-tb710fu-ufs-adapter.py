@@ -26,6 +26,10 @@ PATCHES = (
     ROOT / 'patches/ufs/0010-event-driven-root-publication.patch',
     # Bounded root settle delay (default 1000 ms, overridable via native-ufs-root-delay).
     ROOT / 'patches/ufs/0011-root-settle-and-stage.patch',
+    # DPU hardware scanout: page-granular stage-1 tables for the display's bank, driven by this
+    # board's own tb710fu-dpu-scanout argument. Ported from the same SoC's caihong implementation,
+    # with the splash reservation taken from this board's ADT rather than the other one's geometry.
+    ROOT / 'patches/ufs/0012-tb710fu-dpu-scanout.patch',
 )
 
 

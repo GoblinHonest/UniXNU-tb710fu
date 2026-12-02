@@ -53,6 +53,22 @@ The adapter script exports that exact commit and never edits fetched caches.
     includes, because `TransferPoll.h` resolves the call while its template
     body is parsed; a later definition is a device-build error the host
     harness never sees.
+10. `0012-tb710fu-dpu-scanout.patch` gives the display's context bank a
+    page-granular stage-1 table, enabled by this board's own
+    `tb710fu-dpu-scanout` boot argument. Before it, `dpuEnable()` identity-mapped
+    `0x80000000..0xffffffff` with two 1 GiB block descriptors: the display's
+    framebuffer at `0xd5100000` was inside that range, so the fetch did not fault
+    for being unmapped and the 0002 fault watch reported success while the display
+    still fetched nothing. Group 2 keeps its identity block so the boot loader's
+    scanout at `0xb8000000` still works; group 3 — on this board only the splash
+    reservation — becomes a table over exactly `[0xd5100000, 0xd7c00000)`, the
+    range the board ADT's `/reserved-memory/splash_region` declares. Ported from
+    the same SoC's caihong port, which splices equivalent tables into the driver
+    at build time; here it is a patch, so the source stays reproducible from this
+    directory alone. Patch 0002 still refuses `sheng-wifi`, `sheng-dpu` and
+    `sheng-dpu-scanout` by name, because those carry the other board's
+    expectations; the TB710FU name reaches the same survey and the same table.
+    Not yet verified on hardware.
 
 The controller/GCC/SID facts come from the same-device Linux commit
 `4d04410798b538fbe4b50664e3a66d9500a2ed31`, documented in
