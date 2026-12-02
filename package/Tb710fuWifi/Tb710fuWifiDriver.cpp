@@ -523,6 +523,16 @@ void wifiWorker(void *, wait_result_t)
     if (error) {
         native_tb710fu_wifi_stats[1] = (int32_t)error;
         printf("TB710FU Wifi: stage 1 failed (%d)\n", error);
+        /* Diagnostics for ERR_LINK: the PCIe power step records the LTSSM word,
+         * port_debug0 (bits 5:0 are the LTSSM state, L0 is 0x11) and
+         * port_debug1 (bit 4 set once the link is trained). Without these the
+         * only visible symptom is "link did not come up". */
+        printf("TB710FU Wifi: link diag ltssm=%08x dbg0=%08x dbg1=%08x "
+               "gdsc=%08x gdsc_phy=%08x halt=%02x linkctl=%08x\n",
+               (unsigned)gWifi.pci.ltssm, (unsigned)gWifi.pci.port_debug0,
+               (unsigned)gWifi.pci.port_debug1, (unsigned)gWifi.pci.gdsc_word,
+               (unsigned)gWifi.pci.gdsc_phy_word, (unsigned)gWifi.pci.branch_halts,
+               (unsigned)gWifi.pci.link_control);
         thread_terminate(current_thread());
         return;
     }
