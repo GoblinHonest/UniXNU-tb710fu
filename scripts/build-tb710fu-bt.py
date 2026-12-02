@@ -26,8 +26,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # same way build-tb710fu-macos27-services.py does; build outputs stay in the materialised tree (ROOT).
 DEVICE = Path(os.environ['UNIXNU_DEVICE']).resolve() if os.environ.get('UNIXNU_DEVICE') else ROOT
 PACKAGE = DEVICE / 'package/Tb710fuBluetooth'
-# The WCN7850 rail table and RPMH encoder live in the Wi-Fi package; the Bluetooth archive
-# builds its own copy of the source rather than linking the Wi-Fi archive.
+# The WCN7850 rail table and RPMH encoder live in the Wi-Fi package. The Bluetooth archive
+# compiles against their headers only: libTb710fuWifi.a already provides the definitions, and
+# both archives are force-loaded into the same kernel link.
 TREE_WIFI = DEVICE / 'package/Tb710fuWifi'
 OUT = ROOT / 'build/tb710fu-bt'
 
@@ -39,12 +40,20 @@ C_SOURCES = [
     PACKAGE / 'Tb710fuBluetoothHci.c',
     PACKAGE / 'Tb710fuBluetoothQca.c',
     PACKAGE / 'Tb710fuBluetoothPower.c',
-    # Shared WCN7850 rail table + RPMH encoder; also built into the Wi-Fi archive, but this
-    # archive needs its own copy because each one links independently.
-    TREE_WIFI / 'Tb710fuWcnPmu.c',
+    # Tb710fuWcnPmu.c is deliberately NOT compiled here. It is already a member of
+    # libTb710fuWifi.a, and both archives appear in CONFIG_XNU_EXTRA_LD_ARCHIVES under
+    # -Wl,-force_load, so every member of both is pulled into the single kernel link. A second
+    # copy would define tb_wcn_resolve / tb_wcn_rail_writes / tb_wcn_finish_writes twice and fail
+    # the link with duplicate symbols. The Bluetooth archive only needs the declarations, which
+    # the include paths below provide.
 ]
 CPP_SOURCES = [PACKAGE / 'Tb710fuBluetooth.cpp',
                PACKAGE / 'Tb710fuBluetoothWcnPmu.cpp']
+# Only the TU that publishes the IOService metaclass has an eager constructor to defer. The rail
+# provider is a plain stub with no dynamic initialiser, so it emits no __mod_init_func section at
+# all and defer_constructor() would abort on it ("expected eager metaclass constructor section
+# missing"). Keep this list explicit: a new file must opt in, not be swept in.
+DEFER_METACLASS = {'Tb710fuBluetooth.cpp'}
 HEADERS = [
     PACKAGE / 'Tb710fuBluetoothBoard.h',
     PACKAGE / 'Tb710fuBluetoothGeni.h',
@@ -219,9 +228,12 @@ def main():
     objects, commands = [], {}
     includes = [PACKAGE, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern',
                 # Tb710fuBluetoothWcnPmu.cpp drives the module's board rails through the same
-                # RPMH helper and rail table the Wi-Fi package uses.
-                tree / 'package/Tb710fuWifi',
-                tree / 'package/Tb710fuUsbCdc']
+                # RPMH helper and rail table the Wi-Fi package uses. These must hang off DEVICE,
+                # not the materialised tree: <tree>/package is not the device package directory
+                # (the archive build resolves sources through UNIXNU_DEVICE), so an include under
+                # it silently yields no headers and Tb710fuWcnPmu.c fails on 'CdcQcomRpmh.h'.
+                DEVICE / 'package/Tb710fuWifi',
+                DEVICE / 'package/Tb710fuUsbCdc']
 
     for source in C_SOURCES:
         output = OUT / (source.stem + '.o')
@@ -247,10 +259,13 @@ def main():
         if result.returncode:
             raise SystemExit(f'{source.name}:\nCMD: {" ".join(command)}\n{result.stdout[-6000:]}')
         target.check_object(output.read_bytes(), source.name)
-        late = output.with_suffix('.late.o')
-        defer_constructor(output, late, '__GLOBAL__sub_I_' + source.name)
-        target.check_object(late.read_bytes(), source.name + ' deferred')
-        objects.append(late)
+        if source.name in DEFER_METACLASS:
+            late = output.with_suffix('.late.o')
+            defer_constructor(output, late, '__GLOBAL__sub_I_' + source.name)
+            target.check_object(late.read_bytes(), source.name + ' deferred')
+            objects.append(late)
+        else:
+            objects.append(output)
 
     subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *map(str, objects)], check=True)
     digest = sha(archive)

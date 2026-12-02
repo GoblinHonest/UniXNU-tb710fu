@@ -35,9 +35,6 @@ constexpr uint32_t kWcnCmdDbBytes = TB_WCN_CMD_DB_BYTES;
 constexpr uint64_t kWcnRscBase = TB_WCN_RSC_BASE;
 constexpr uint32_t kWcnRscBytes = TB_WCN_RSC_BYTES;
 
-/* RPMH driver id for the applications RSC on this SoC. */
-constexpr uint32_t kWcnRscDriverId = 2u;
-
 /* One active-only TCS slot, the same one the CDC transport uses for its rail votes. */
 constexpr unsigned kWcnTcs = 2u;
 
@@ -61,6 +58,21 @@ IOMemoryMap *wcnMap(uint64_t address, uint32_t bytes)
     IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
     desc->release();
     return map;
+}
+
+/* Byte-addressed RSC access, matching CdcXnu.c's cdc_write/cdc_read. The offsets the RPMH helper
+ * produces are byte offsets from the TCS block base, so they are added to the byte pointer and
+ * the store is followed by a DSB - the same barrier the CDC transport uses before it relies on
+ * the request having reached the RSC. */
+uint32_t rscWord(const volatile uint8_t *base, unsigned offset)
+{
+    return *reinterpret_cast<const volatile uint32_t *>(base + offset);
+}
+
+void rscWrite(volatile uint8_t *base, unsigned offset, uint32_t value)
+{
+    *reinterpret_cast<volatile uint32_t *>(base + offset) = value;
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 bool wcnSurvey(void)
@@ -120,9 +132,9 @@ bool wcnSetPower(void *, bool on)
         return false;
     }
 
-    volatile uint32_t *rsc =
-        reinterpret_cast<volatile uint32_t *>(gWcn.rscMap->getVirtualAddress());
-    const struct tb710fu_cdc_rsc_layout layout = tb710fu_cdc_rsc_layout(rsc[0]);
+    volatile uint8_t *rsc =
+        reinterpret_cast<volatile uint8_t *>(gWcn.rscMap->getVirtualAddress());
+    const struct tb710fu_cdc_rsc_layout layout = tb710fu_cdc_rsc_layout(rscWord(rsc, 0));
     for (unsigned i = 0; i < TB_WCN_RAIL_COUNT; ++i) {
         struct tb710fu_cdc_rpmh_write writes[24];
         unsigned n = tb_wcn_rail_writes(&gWcn.state, i, &layout, kWcnTcs, writes,
@@ -131,12 +143,12 @@ bool wcnSetPower(void *, bool on)
             printf("TB710FU WcnPmu: rail %u produced no request\n", i);
             return false;
         }
-        for (unsigned w = 0; w < n; ++w) rsc[0xd00u / 4u + writes[w].offset / 4u] = writes[w].value;
+        for (unsigned w = 0; w < n; ++w) rscWrite(rsc, 0xd00u + writes[w].offset, writes[w].value);
         /* The active-TCS completion latch is not visible through the CPU on this board, so match
          * the bounded delay CdcXnu.c uses and always return the TCS to idle. */
         IODelay(2000);
         n = tb_wcn_finish_writes(&layout, kWcnTcs, writes, sizeof writes / sizeof writes[0]);
-        for (unsigned w = 0; w < n; ++w) rsc[0xd00u / 4u + writes[w].offset / 4u] = writes[w].value;
+        for (unsigned w = 0; w < n; ++w) rscWrite(rsc, 0xd00u + writes[w].offset, writes[w].value);
         gWcn.state.rail[i].enabled = static_cast<uint32_t>(1u);
     }
     gWcn.railsOn = true;

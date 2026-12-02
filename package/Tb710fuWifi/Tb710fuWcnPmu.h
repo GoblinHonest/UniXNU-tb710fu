@@ -37,6 +37,16 @@
 struct tb710fu_cdc_rsc_layout;
 struct tb710fu_cdc_rpmh_write;
 
+/* This header is shared by a C translation unit (Tb710fuWcnPmu.c) and a C++ one
+ * (Tb710fuBluetoothWcnPmu.cpp). The definitions live in the C object, so the C++ caller has to
+ * see C linkage; without these guards it emits a mangled reference and the kernel link fails on
+ * an undefined _Z14tb_wcn_resolvePKhmP16tb_wcn_pmu_state. Every other header shared across the
+ * boundary in this tree (Tb710fuBluetoothPower.h, Tb710fuWifiBoard.h, ...) carries the same
+ * guards. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Live command database and the apps RSC TCS block, both from CdcHardware.h:
  * sm8650.dtsi cmd-db 0x81c60000 + 0x20000 and apps RSC 0x17a20000. */
 #define TB_WCN_CMD_DB_BASE   UINT64_C(0x081c60000)
@@ -94,5 +104,9 @@ unsigned tb_wcn_rail_writes(const struct tb_wcn_pmu_state *state, unsigned index
 /* Return the TCS to idle once the request has been accepted. */
 unsigned tb_wcn_finish_writes(const struct tb710fu_cdc_rsc_layout *layout, unsigned tcs,
                               struct tb710fu_cdc_rpmh_write *writes, unsigned capacity);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* TB710FU_WCN_PMU_H */

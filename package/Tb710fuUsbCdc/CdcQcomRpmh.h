@@ -83,7 +83,10 @@ static inline int tb710fu_cdc_cmd_db_find(const uint8_t *db, size_t bytes,
                 same = entry[byte] == (uint8_t)id[byte];
             if (!same) continue;
 
-            struct tb710fu_cdc_rpmh_resource resource = {0};
+            /* Fully braced on purpose: this header is also compiled from C++ (the Bluetooth
+             * rail provider), where -Wall -Wextra -Werror reports a bare `= {0}` as
+             * -Wmissing-field-initializers. The explicit form warns in neither language. */
+            struct tb710fu_cdc_rpmh_resource resource = {0u, {0u}, 0u};
             resource.address = tb710fu_cdc_le32(entry + 16);
             const size_t auxiliary_bytes = tb710fu_cdc_le16(entry + 20);
             const size_t auxiliary = data + tb710fu_cdc_le16(entry + 22);
