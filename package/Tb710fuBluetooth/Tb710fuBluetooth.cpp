@@ -477,12 +477,27 @@ bool stageResetAndVersion()
          * it". These are reads only: the RX FIFO word count and the two status registers say
          * whether any byte ever arrived. A word count of 0 with S_IRQ clean means the line is
          * idle/floating - the module is not powered up far enough to talk - whereas a non-zero
-         * count with rx_irq errors means it is talking but the framing or the read path is wrong. */
-        btprintf("hci reset diag: rxfifo=%u s_irq=%08x m_irq=%08x geni_status=%08x\n",
+         * count with rx_irq errors means it is talking but the framing or the read path is wrong.
+         *
+         * The three extra fields exist because the obvious next question is whether we are even
+         * allowed to receive, and whether the command really left the controller.
+         *   rfr        UART_MANUAL_RFR. tb_bt_geni_set_flow(true) leaves it at 0, which means the
+         *              receiver is open; bit 31 set with bit 1 set means we are asserting RFR not
+         *              ready and no module could ever deliver a byte. Reading it back is the only
+         *              way to know which state the hardware is actually in, rather than which state
+         *              the call sequence intends.
+         *   tx_fifo    TX FIFO word count. Non-zero after the write means the command is still
+         *              queued, so RX has nothing to answer yet.
+         *   m_cmd      M_GENI_CMD_ACTIVE/alive bits from GENI_STATUS, so a stuck main-side command
+         *              is visible instead of being guessed from a timeout. */
+        btprintf("hci reset diag: rxfifo=%u s_irq=%08x m_irq=%08x geni_status=%08x"
+                 " rfr=%08x tx_fifo=%u\n",
                  (unsigned)(geniRead(nullptr, TB_GENI_RX_FIFO_STATUS) & TB_RX_FIFO_WC_MASK),
                  (unsigned)geniRead(nullptr, TB_GENI_S_IRQ_STATUS),
                  (unsigned)geniRead(nullptr, TB_GENI_M_IRQ_STATUS),
-                 (unsigned)geniRead(nullptr, TB_GENI_STATUS));
+                 (unsigned)geniRead(nullptr, TB_GENI_STATUS),
+                 (unsigned)geniRead(nullptr, TB_UART_MANUAL_RFR),
+                 (unsigned)(geniRead(nullptr, TB_GENI_TX_FIFO_STATUS) & TB_TX_FIFO_WC_MASK));
     }
 
     TbBtQcaVersion version = {};
