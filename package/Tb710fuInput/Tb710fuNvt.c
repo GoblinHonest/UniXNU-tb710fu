@@ -82,7 +82,7 @@ int tb710fu_nvt_read(struct tb710fu_nvt_chip *chip, uint32_t address, uint8_t *d
         result = nvt_set_page(chip, address + (uint32_t)done);
         if (result != TB710FU_NVT_OK) return result;
         chip->scratch[0] = (uint8_t)((address + done) & 0x7Fu);
-        chip->scratch[1] = 0u;
+        memset(chip->scratch + 1, 0, chunk + 1);
         result = nvt_xfer(chip, chip->scratch, chip->rx, chunk + 2u);
         if (result != TB710FU_NVT_OK) return result;
         memcpy(data + done, &chip->rx[2], chunk);
@@ -205,6 +205,41 @@ int tb710fu_nvt_read_frame(struct tb710fu_nvt_chip *chip, uint8_t *frame)
     if (!chip || !frame) return TB710FU_NVT_ERR_PARAM;
     frame[0] = 0u;
     return tb710fu_nvt_read(chip, chip->event_buf, &frame[1], TB710FU_NVT_FRAME_BYTES);
+}
+
+int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
+                              unsigned width, unsigned height,
+                              struct tb710fu_nvt_point *points, size_t capacity)
+{
+    const size_t stride = 6;
+    unsigned seen = 0;
+    size_t count = 0;
+    unsigned recovery = 0;
+    unsigned watchdog = 0;
+
+    if (!report || !points || !width || !height || bytes < stride * TB710FU_NVT_MAX_CONTACTS)
+        return TB710FU_NVT_ERR_PARAM;
+
+    for (size_t i = 0; i < stride; ++i) {
+        recovery += report[i] == 0x77u;
+        watchdog += report[i] == 0xfdu || report[i] == 0xfeu;
+    }
+    if (recovery == stride || watchdog == stride)
+        return TB710FU_NVT_ERR_FRAME;
+
+    for (size_t i = 0; i < TB710FU_NVT_MAX_CONTACTS && count < capacity; ++i) {
+        const uint8_t *slot = report + i * stride;
+        const unsigned id = slot[0] >> 3;
+        const unsigned state = slot[0] & 7u;
+        const unsigned x = ((unsigned)slot[1] * 256u + slot[2]) / 10u;
+        const unsigned y = ((unsigned)slot[3] * 256u + slot[4]) / 10u;
+        if (id == 0 || id > TB710FU_NVT_MAX_CONTACTS || (state != 1 && state != 2) ||
+            x >= width || y >= height || (seen & (1u << id)))
+            continue;
+        seen |= 1u << id;
+        points[count++] = (struct tb710fu_nvt_point){(uint8_t)id, (uint16_t)x, (uint16_t)y};
+    }
+    return (int)count;
 }
 
 int tb710fu_nvt_frame_parse(const uint8_t *frame, size_t bytes, struct tb710fu_nvt_peek *peek)

@@ -252,6 +252,7 @@ extern "C" void native_legacy_parent_complete_current_swap(void *);
 extern "C" void native_legacy_parent_display_dimensions(void *,uint32_t *,uint32_t *);
 extern "C" int native_legacy_parent_apply_state_request(void *,OriginalLegacyStateRequest *,bool);
 extern "C" void native_legacy_parent_create_default_surface(void *);
+extern "C" void native_legacy_power_transition(bool);
 '''
     for slot, base in renames:
         header += f'#define {base} {abi["names"][base][0]}\n'
@@ -356,7 +357,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
     forwarders = ('    // pl21: base bodies this backend does not implement dispatch through the adopted live vtable.\n'
                   '    void getDisplayDimensions(uint32_t *width,uint32_t *height) override {native_legacy_parent_display_dimensions(this,width,height);}\n'
                   '    void completeCurrentSwap() override {native_legacy_parent_complete_current_swap(this);}\n'
-                  '    int applyStateRequest(OriginalLegacyStateRequest *request,bool powered) override {return native_legacy_parent_apply_state_request(this,request,powered);}\n'
+                  '    int applyStateRequest(OriginalLegacyStateRequest *request,bool powered) override {\n'
+                  '        const int rc=native_legacy_parent_apply_state_request(this,request,powered);\n'
+                  '        if(rc==0 && request && !request->skipPowered)native_legacy_power_transition(request->powered!=0);\n'
+                  '        return rc;\n'
+                  '    }\n'
                   '    void create_default_fb_surface() override {native_legacy_parent_create_default_surface(this);}\n')
     text = text.replace(anchor, forwarders + anchor, 1)
 
@@ -473,6 +478,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            attached?"attached":"not attached",(int)loaded,(void *)object,(void *)display,\n'
          '            display && display->getMetaClass()?display->getMetaClass()->getClassName():"none",\n'
          '            (int)abstractBase,(int)inited,(int)attached,(int)(edid!=nullptr));\n'),
+        ('        IOReturn status=native_legacy_parent_set_power_state(this,ordinal,device);\n'
+         '        native_legacy_pm_observed(4,status,ordinal);return status;\n',
+         '        IOReturn status=native_legacy_parent_set_power_state(this,ordinal,device);\n'
+         '        if(status==kIOReturnSuccess)native_legacy_power_transition(ordinal!=0);\n'
+         '        native_legacy_pm_observed(4,status,ordinal);return status;\n'),
         ('    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
          '        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;\n'
          '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'

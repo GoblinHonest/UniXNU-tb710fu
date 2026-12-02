@@ -35,6 +35,8 @@
 #define TB710FU_HID_TOUCH_LOGICAL_Y   1999u
 
 #define TB710FU_HID_KEY_BYTES         1u
+#define TB710FU_HID_POINTER_BYTES     5u
+#define TB710FU_HID_POINTER_MAX       32767u
 
 #define TB710FU_HID_KEY_POWER         (1u << 0)
 #define TB710FU_HID_KEY_VOLUME_UP     (1u << 1)
@@ -51,6 +53,8 @@ extern const uint8_t tb710fu_hid_touch_descriptor[];
 extern const unsigned tb710fu_hid_touch_descriptor_bytes;
 extern const uint8_t tb710fu_hid_keys_descriptor[];
 extern const unsigned tb710fu_hid_keys_descriptor_bytes;
+extern const uint8_t tb710fu_hid_pointer_descriptor[];
+extern const unsigned tb710fu_hid_pointer_descriptor_bytes;
 
 /* Pack one touch report. Returns the filled length (TB710FU_HID_TOUCH_BYTES) or
  * 0 on a malformed argument. `contacts` must hold `count` entries; slots
@@ -60,6 +64,10 @@ unsigned tb710fu_hid_touch_report(const struct tb710fu_hid_contact *contacts, un
 
 /* Pack one key report. Returns TB710FU_HID_KEY_BYTES or 0. */
 unsigned tb710fu_hid_key_report(unsigned keys, uint8_t *report, size_t bytes);
+
+/* Pack one absolute pointer report (button + 16-bit X/Y in 0..32767). */
+unsigned tb710fu_hid_pointer_report(int down, uint16_t x, uint16_t y,
+                                    uint8_t *report, size_t bytes);
 
 /* Minimal HID item interpreter used by the host tests: returns the total
  * number of Input-report bits the descriptor declares for `report_id`, or 0

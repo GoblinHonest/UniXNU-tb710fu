@@ -70,6 +70,14 @@ extern void tb710fu_a750_start(void)
     __attribute__((weak_import));
 extern void tb710fu_a750_report(void)
     __attribute__((weak_import));
+extern void tb710fu_backlight_report(void)
+    __attribute__((weak_import));
+extern bool tb710fu_backlight_power(bool on)
+    __attribute__((weak_import));
+extern int tb710fu_backlight_set_level(uint32_t level)
+    __attribute__((weak_import));
+extern void tb710fu_input_report(void)
+    __attribute__((weak_import));
 extern volatile uint32_t armcpu_gic_ready;
 extern volatile uint64_t armcpu_timer_interrupts;
 extern kern_return_t armcpu_spi_attach(uint32_t intid, bool edge,
@@ -682,7 +690,8 @@ static unsigned cdc_verb(const char *verb)
 {
     static const char *const names[] = {
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
-        "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu"
+        "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
+        "bl", "input"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -865,6 +874,8 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   disp            GopDisplay clients/frames/swap summary\n");
     cdc_log("TB710FU SHELL:   frame           GOP capture: arm, status, read <id> <src|dst> <row>\n");
     cdc_log("TB710FU SHELL:   gpu             GPU submission and completion counters\n");
+    cdc_log("TB710FU SHELL:   bl [off|on|N]   SY7758 backlight status or control\n");
+    cdc_log("TB710FU SHELL:   input           Touchscreen and PMIC keys status\n");
     cdc_log("TB710FU SHELL:   edl             3 s hands-free EDL reset\n");
     cdc_log("TB710FU SHELL:   reboot          PSCI SYSTEM_RESET\n");
     cdc_log("TB710FU SHELL:   bootloader      reboot into the bootloader\n");
@@ -913,6 +924,37 @@ static void cdc_exec_pending_cmd(void)
         cdc_log("TB710FU CDC: cmd=gpu\n");
         if (tb710fu_a750_report) tb710fu_a750_report();
         else cdc_log("TB710FU SHELL: gpu unavailable\n");
+        return;
+    } else if (cmd == 14u) {
+        const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
+        cdc_log("TB710FU CDC: cmd=bl\n");
+        if (!arg) {
+            if (tb710fu_backlight_report) tb710fu_backlight_report();
+            else cdc_log("TB710FU SHELL: bl unavailable\n");
+        } else if (arg[0] == 'o' && arg[1] == 'f' && arg[2] == 'f' && arg[3] == '\0') {
+            if (tb710fu_backlight_power) (void)tb710fu_backlight_power(false);
+            else cdc_log("TB710FU SHELL: bl unavailable\n");
+        } else if (arg[0] == 'o' && arg[1] == 'n' && arg[2] == '\0') {
+            if (tb710fu_backlight_power) (void)tb710fu_backlight_power(true);
+            else cdc_log("TB710FU SHELL: bl unavailable\n");
+        } else if (arg[0] >= '0' && arg[0] <= '9') {
+            uint32_t lvl = 0u;
+            for (const char *p = arg; *p >= '0' && *p <= '9'; ++p) {
+                lvl = lvl * 10u + (uint32_t)(*p - '0');
+                if (lvl > 4080u) lvl = 4080u;
+            }
+            if (tb710fu_backlight_set_level) {
+                int rc = tb710fu_backlight_set_level(lvl);
+                cdc_log("TB710FU Backlight: set %u rc=%d\n", lvl, rc);
+            } else cdc_log("TB710FU SHELL: bl unavailable\n");
+        } else if (tb710fu_backlight_report) {
+            tb710fu_backlight_report();
+        }
+        return;
+    } else if (cmd == 15u) {
+        cdc_log("TB710FU CDC: cmd=input\n");
+        if (tb710fu_input_report) tb710fu_input_report();
+        else cdc_log("TB710FU SHELL: input unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;

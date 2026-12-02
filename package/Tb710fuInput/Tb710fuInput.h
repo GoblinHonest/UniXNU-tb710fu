@@ -6,6 +6,9 @@
 #ifndef TB710FU_INPUT_H
 #define TB710FU_INPUT_H
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,6 +26,19 @@ void tb710fu_input_stop(void);
  * addon blob. Never uploads anything to the controller. Returns 0 when the
  * image parses and the DLM checksum matches. */
 int tb710fu_input_firmware_check(const void *image, unsigned bytes);
+
+/* Shared IOLock-protected SM8650 GCC QUP1 clock vote register (0x152008). */
+uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value);
+
+/* Dual SY7758 backlight power & brightness control (i2c6 master + i2c2 slave). */
+void tb710fu_backlight_init(void);
+bool tb710fu_backlight_power(bool on);
+bool tb710fu_backlight_is_off(void);
+int tb710fu_backlight_set_level(uint32_t level);
+void tb710fu_backlight_report(void);
+
+/* COM5 diagnostic report for touch and hardware keys. */
+void tb710fu_input_report(void);
 
 #ifdef __cplusplus
 }

@@ -81,27 +81,54 @@
  *
  *   clock-controller@100000 { compatible = "qcom,gcc-sm8650"; reg = <0 0x00100000 0 0x1f4200>; }
  *   spi4 clocks = <&gcc GCC_QUPV3_WRAP1_S4_CLK>
- *   spi4 power-domains = <&rpmhpd RPMHPD_CX>
+ *   i2c6 clocks = <&gcc GCC_QUPV3_WRAP1_S6_CLK>
+ *   i2c2 clocks = <&gcc GCC_QUPV3_WRAP1_S2_CLK>
  *
- * Only the window base is a DTS fact. The branch/RCG register offsets inside
- * GCC are not described by any pinned file, so this port does not write them:
- * it requires the SE to be already clocked by the firmware that handed the
- * device over (see Tb710fuInputProbe.cpp, stage 2 "clock present" check).
+ * The offsets below come from the SM8650 Linux clock driver (gcc-sm8650.c).
+ * The port reuses the firmware's root clock configuration and votes for the
+ * QUP1 wrapper and serial engine branches before accessing QUP1 MMIO.
  */
 #define TB710FU_GCC_BASE            UINT64_C(0x00100000)
 #define TB710FU_GCC_BYTES           0x1F4200u
+#define TB710FU_GCC_QUP1_VOTE_BASE  UINT64_C(0x00152000)
+#define TB710FU_GCC_QUP1_VOTE_OFF   0x8u
+#define TB710FU_GCC_WRAP1_CBCR_BASE UINT64_C(0x00123000)
+#define TB710FU_GCC_SE_CBCR_BASE    UINT64_C(0x00118000)
+#define TB710FU_GCC_WRAP1_COMMON    (0xFu << 18)
+#define TB710FU_GCC_SE2_CBCR        0x18274u
+#define TB710FU_GCC_SE4_CBCR        0x183BCu
+#define TB710FU_GCC_SE4_RCG_CFG     0x183CCu
+#define TB710FU_GCC_SE6_CBCR        0x1862Cu
+#define TB710FU_GCC_SE4_VOTE        0x52008u
+#define TB710FU_GCC_SE2_VOTE_MASK   (1u << 24)
+#define TB710FU_GCC_SE4_VOTE_MASK   (1u << 26)
+#define TB710FU_GCC_SE6_VOTE_MASK   (1u << 28)
+#define TB710FU_GCC_BRANCH_OFF      (1u << 31)
+
+/* Backlight I2C engines on QUP1: sm8650-lenovo-tb710fu.dts
+ *   &i2c6 (0xa98000, SE6): backlight@2e silergy,sy7758-master
+ *   &i2c2 (0xa88000, SE2): backlight@2e silergy,sy7758-salve
+ */
+#define TB710FU_I2C6_BASE           UINT64_C(0x00A98000)
+#define TB710FU_I2C2_BASE           UINT64_C(0x00A88000)
+#define TB710FU_I2C_SE_BYTES        0x4000u
 
 /* ---- Pin control: sm8650.dtsi pinctrl@f100000 ----
  *   reg = <0 0x0f100000 0 0x300000>; gpio-controller; #gpio-cells = <2>;
  *   gpio-ranges = <&tlmm 0 0 211>; interrupts = <GIC_SPI 208 ...>;
- * The pin function is already set by the firmware that hands the SE over
- * ("qup1_se4" on pins 48..51), so this port never maps or reprograms TLMM;
- * these constants are provenance only and no code reads them.
+ * pinctrl-sm8650.c describes one control register per GPIO at a 4 KiB stride
+ * starting at 0x0f100000 (SM8650 1 MiB reg prefix -> GPIO 0 at 0x0f100000).
+ * Its group table selects qup1_se4 as function 1 on pins 48 through 51.
  */
 #define TB710FU_TLMM_BASE           UINT64_C(0x0F100000)
 #define TB710FU_TLMM_BYTES          0x300000u
 #define TB710FU_TLMM_GPIO_COUNT     211u
 #define TB710FU_TLMM_SUMMARY_GIC_SPI 208u
+#define TB710FU_TLMM_GPIO_STRIDE    0x1000u
+#define TB710FU_TLMM_MUX_SHIFT      2u
+#define TB710FU_TLMM_MUX_MASK       0xFu
+#define TB710FU_TLMM_PULL_MASK      0x3u
+#define TB710FU_TLMM_DRIVE_MASK     (0x7u << 6)
 
 /* ---- PMIC keys ----
  *

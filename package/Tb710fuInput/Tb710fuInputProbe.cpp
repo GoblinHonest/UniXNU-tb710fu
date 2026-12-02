@@ -29,16 +29,22 @@
  */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
+#include <libkern/libkern.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -111,6 +117,8 @@ Region gWrap;
 Region gSpmiCore;
 Region gSpmiObs;
 Region gSpmiCnfg;
+Region gQupVote;
+IOLock *gQupVoteLock = nullptr;
 
 struct tb710fu_geni_spi gGeni;
 struct tb710fu_nvt_chip gChip;
@@ -120,6 +128,12 @@ struct tb710fu_keys gKeys;
 struct tb710fu_key_filter gKeyFilter;
 struct tb710fu_input_options gOptions;
 
+enum HidDeviceKind {
+    kHidTouch = 0,
+    kHidKeys = 1,
+    kHidPointer = 2,
+};
+
 struct InputBuffers {
     struct tb710fu_nvt_core core;
     uint8_t scratch[TB710FU_NVT_READ_MAX];
@@ -127,18 +141,22 @@ struct InputBuffers {
     uint8_t frame[TB710FU_NVT_READ_BYTES];
     uint64_t touchVtable[TB710FU_HID_VTABLE_SLOTS];
     uint64_t keysVtable[TB710FU_HID_VTABLE_SLOTS];
+    uint64_t pointerVtable[TB710FU_HID_VTABLE_SLOTS];
 };
 InputBuffers *gBuf = nullptr;
 
 ::IOService *gTouchDevice = nullptr;
 ::IOService *gKeysDevice = nullptr;
+::IOService *gPointerDevice = nullptr;
 ::IOService *gHidResource = nullptr;
 
 bool gTouchVtableReady = false;
 bool gKeysVtableReady = false;
+bool gPointerVtableReady = false;
 bool gHidMetaAttempted = false;
 bool gTouchReportSent = false;
 bool gKeysReportSent = false;
+bool gPointerReportSent = false;
 
 thread_t gTouchThread = nullptr;
 thread_t gKeysThread = nullptr;
@@ -146,8 +164,68 @@ int gStop = 0;
 
 IOBufferMemoryDescriptor *gTouchReport = nullptr;
 IOBufferMemoryDescriptor *gKeysReport = nullptr;
+IOBufferMemoryDescriptor *gPointerReport = nullptr;
 uint8_t gLastTouch[TB710FU_HID_TOUCH_BYTES];
 uint8_t gLastKeys[TB710FU_HID_KEY_BYTES];
+uint8_t gLastPointer[TB710FU_HID_POINTER_BYTES];
+
+/* Diagnostic counters for COM5 `input` command */
+volatile uint32_t gTouchFrames = 0u;
+volatile uint32_t gTouchErrors = 0u;
+volatile uint32_t gTouchContacts = 0u;
+volatile uint32_t gTouchLastX = 0u;
+volatile uint32_t gTouchLastY = 0u;
+volatile uint32_t gPointerReports = 0u;
+volatile uint32_t gKeyPowerPresses = 0u;
+volatile uint32_t gKeyVolUpPresses = 0u;
+volatile uint32_t gKeyVolDownPresses = 0u;
+volatile uint32_t gKeyWakes = 0u;
+volatile uint32_t gKeySleeps = 0u;
+volatile uint32_t gTouchReady = 0u;
+volatile uint32_t gKeysReady = 0u;
+volatile uint32_t gTouchSpiMode = 0u;
+
+uint64_t now_ns(void)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+void compute_display_container_uuid(char out[37])
+{
+    /* Exact FNV-1a v5 UUID used by NativeLegacyDisplay::containerID() so
+     * WindowServer binds our touch digitizer to the 3200x2000 display. */
+    uint64_t seed = 0;
+    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+        if (id && id->getLength() >= sizeof(seed)) {
+            memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+        }
+        chosen->release();
+    }
+    static const char label[] = "builtin-display-container";
+    uint64_t h = 0xcbf29ce484222325ull;
+    uint8_t u[16];
+    for (unsigned i = 0; i < 8u; ++i) {
+        h = (h ^ ((seed >> (8u * i)) & 0xffu)) * 0x100000001b3ull;
+    }
+    for (unsigned half = 0; half < 2u; ++half) {
+        for (const char *c = label; *c; ++c) {
+            h = (h ^ (uint8_t)*c) * 0x100000001b3ull;
+        }
+        h = (h ^ half) * 0x100000001b3ull;
+        for (unsigned i = 0; i < 8u; ++i) {
+            u[half * 8u + i] = (uint8_t)(h >> (8u * i));
+        }
+    }
+    u[6] = (uint8_t)((u[6] & 0x0fu) | 0x50u);
+    u[8] = (uint8_t)((u[8] & 0x3fu) | 0x80u);
+    snprintf(out, 37,
+             "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+             u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+             u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+}
 
 /* ---- GENI callbacks ---- */
 
@@ -224,7 +302,7 @@ void install_hid_override(uint64_t *table, unsigned slot, void *function)
         ptrauth_blend_discriminator(&table[slot], tb710fu_hid_slot_diversity[slot]));
 }
 
-bool adopt_vtable(::IOService *device, uint64_t *table, bool touch)
+bool adopt_vtable(::IOService *device, uint64_t *table, HidDeviceKind kind)
 {
     /* The live object's vptr is signed with the C++ vtable key; strip it before
      * treating the result as a table of function pointers. */
@@ -260,8 +338,10 @@ bool adopt_vtable(::IOService *device, uint64_t *table, bool touch)
 
         *(void **)(void *)device = vptr;
     }
-    if (touch) {
+    if (kind == kHidTouch) {
         gTouchVtableReady = true;
+    } else if (kind == kHidPointer) {
+        gPointerVtableReady = true;
     } else {
         gKeysVtableReady = true;
     }
@@ -298,6 +378,9 @@ IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
     if ((const void *)self == (const void *)gTouchDevice) {
         descriptor = tb710fu_hid_touch_descriptor;
         length = tb710fu_hid_touch_descriptor_bytes;
+    } else if ((const void *)self == (const void *)gPointerDevice) {
+        descriptor = tb710fu_hid_pointer_descriptor;
+        length = tb710fu_hid_pointer_descriptor_bytes;
     } else if ((const void *)self == (const void *)gKeysDevice) {
         descriptor = tb710fu_hid_keys_descriptor;
         length = tb710fu_hid_keys_descriptor_bytes;
@@ -398,7 +481,8 @@ const OSMetaClass *ensure_hid_metaclass()
 }
 
 ::IOService *create_hid_device(const char *product, unsigned usage_page, unsigned usage,
-                               unsigned vendor, unsigned product_id, uint64_t *table, bool touch)
+                               unsigned vendor, unsigned product_id, uint64_t *table,
+                               HidDeviceKind kind)
 {
     const OSMetaClass *meta;
     ::IOService *device;
@@ -426,7 +510,7 @@ const OSMetaClass *ensure_hid_metaclass()
         c2(object, meta);
     }
     device = reinterpret_cast<::IOService *>(object);
-    if (!adopt_vtable(device, table, touch)) {
+    if (!adopt_vtable(device, table, kind)) {
         device->release();
         return nullptr;
     }
@@ -442,18 +526,24 @@ const OSMetaClass *ensure_hid_metaclass()
     device->setProperty("VendorID", vendor, 32);
     device->setProperty("ProductID", product_id, 32);
     device->setProperty("VersionNumber", 0x0100, 32);
-    device->setProperty("Transport", "SPI");
-    if (touch) {
+    device->setProperty("Transport", kind == kHidKeys ? "SPMI" : "SPI");
+    if (kind == kHidTouch) {
         /* AppleMultitouchHIDService's personality carries a hard
-         * Manufacturer=Apple match key on 26C5035r (IOHIDFamilyPrivate.cpp:404). */
+         * Manufacturer=Apple match key on 26C5035r (IOHIDFamilyPrivate.cpp:404),
+         * and WindowServer binds digitizers by matching kUSBContainerID/displayUUID
+         * against NativeLegacyDisplay's IOMFBUUID. */
+        char uuid[37];
+        compute_display_container_uuid(uuid);
         device->setProperty("Manufacturer", "Apple");
+        device->setProperty("kUSBContainerID", uuid);
+        device->setProperty("displayUUID", uuid);
+        device->setProperty("DisplayIntegrated", kOSBooleanTrue);
     }
     device->setProperty("PrimaryUsagePage", usage_page, 32);
     device->setProperty("PrimaryUsage", usage, 32);
     device->setProperty("Built-In", kOSBooleanTrue);
-    device->setProperty("DisplayIntegrated", kOSBooleanTrue);
     /* The generic event personality: without it the family creates the
-     * interface but no event service, and nothing reaches backboardd. */
+     * interface but no event service, and nothing reaches WindowServer. */
     device->setProperty("HIDDefaultBehavior", kOSBooleanTrue);
     return device;
 }
@@ -537,8 +627,82 @@ void touch_thread_entry(void *, wait_result_t)
     touch_loop();
 }
 
+bool touch_vote_clocks(void)
+{
+    Region wrapCbcr{};
+    Region seCbcr{};
+    if (!map_region(TB710FU_GCC_WRAP1_CBCR_BASE, 0x1000u, wrapCbcr) ||
+        !map_region(TB710FU_GCC_SE_CBCR_BASE, 0x1000u, seCbcr)) {
+        if (wrapCbcr.keep) wrapCbcr.keep->release();
+        if (seCbcr.keep) seCbcr.keep->release();
+        TB710FU_LOG("touch: GCC CBCR windows did not map\n");
+        return false;
+    }
+
+    const uint32_t wanted = TB710FU_GCC_WRAP1_COMMON | TB710FU_GCC_SE4_VOTE_MASK;
+    const uint32_t before = tb710fu_qup1_vote_update(wanted, wanted);
+    const uint32_t held = tb710fu_qup1_vote_update(0u, 0u);
+    if (before == UINT32_MAX || held == UINT32_MAX) {
+        wrapCbcr.keep->release();
+        seCbcr.keep->release();
+        TB710FU_LOG("touch: GCC QUP1 vote register unusable\n");
+        return false;
+    }
+
+    const uint32_t wrapOffs[4] = {0x154u, 0x144u, 0x13Cu, 0x140u};
+    uint32_t branches[5] = {};
+    bool running = false;
+    for (unsigned retry = 0; retry < 25u; ++retry) {
+        for (unsigned i = 0; i < 4u; ++i) {
+            branches[i] = rd32(wrapCbcr, wrapOffs[i]);
+        }
+        branches[4] = rd32(seCbcr, TB710FU_GCC_SE4_CBCR - 0x18000u);
+        running = ((held & wanted) == wanted);
+        for (unsigned i = 0; i < 5u; ++i) {
+            const uint32_t cb = branches[i];
+            const bool ahbHwGate = (i == 2u || i == 3u) && ((cb & 2u) != 0u);
+            if (cb == UINT32_MAX || ((cb & TB710FU_GCC_BRANCH_OFF) && !ahbHwGate)) {
+                running = false;
+            }
+        }
+        if (running) break;
+        IOSleep(1);
+    }
+    wrapCbcr.keep->release();
+    seCbcr.keep->release();
+    TB710FU_LOG("touch: GCC vote=%08x->%08x wrap=%x/%x/%x/%x se4=%x running=%u\n",
+                before, held, branches[0], branches[1], branches[2], branches[3],
+                branches[4], running ? 1u : 0u);
+    return running;
+}
+
 bool touch_prepare(void)
 {
+    /* Vote SM8650 GCC QUP1 wrapper + SE4 clocks before touching 0xac0000 / 0xa90000:
+     * reading an unclocked QUPv3 SE window causes a synchronous SError bus abort. */
+    if (!touch_vote_clocks()) {
+        TB710FU_LOG("touch: SE4 clocks did not start; skipping GENI MMIO\n");
+        return false;
+    }
+
+    {
+        Region spiPins{};
+        if (map_region(TB710FU_TLMM_BASE + TB710FU_GPIO_SPI_MISO * TB710FU_TLMM_GPIO_STRIDE,
+                       4u * TB710FU_TLMM_GPIO_STRIDE, spiPins)) {
+            uint32_t p[4];
+            for (unsigned i = 0; i < 4u; ++i) {
+                p[i] = rd32(spiPins, i * TB710FU_TLMM_GPIO_STRIDE);
+            }
+            TB710FU_LOG("touch: TLMM pins 48..51=%04x/%04x/%04x/%04x (mux=%u/%u/%u/%u)\n",
+                        p[0], p[1], p[2], p[3],
+                        (p[0] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK,
+                        (p[1] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK,
+                        (p[2] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK,
+                        (p[3] >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK);
+            spiPins.keep->release();
+        }
+    }
+
     if (!map_region(TB710FU_SE4_BASE, TB710FU_SE4_BYTES, gSe)) {
         TB710FU_LOG("touch: SE4 window did not map\n");
         return false;
@@ -586,8 +750,9 @@ bool touch_engine(void)
                     tb710fu_geni_state_name(gGeni.state));
         return false;
     }
-    result = tb710fu_geni_setup(&gGeni, TB710FU_SPI_MODE_CPOL | TB710FU_SPI_MODE_CPHA,
-                                TB710FU_TS_CS);
+    /* Start in SPI mode 0 (CPOL=0, CPHA=0) as NT36532 DTS declares; touch_start()
+     * also retries mode 3 if identification does not answer in mode 0. */
+    result = tb710fu_geni_setup(&gGeni, 0u, TB710FU_TS_CS);
     if (result != TB710FU_GENI_OK) {
         TB710FU_LOG("touch: GENI setup failed (%d)\n", result);
         return false;
@@ -601,6 +766,24 @@ bool touch_engine(void)
     }
     TB710FU_LOG("touch: engine idle, spi=%u Hz\n", gGeni.cur_speed_hz);
     return true;
+}
+
+void pointer_submit(int down, uint16_t x, uint16_t y)
+{
+    uint8_t report[TB710FU_HID_POINTER_BYTES];
+    unsigned length;
+
+    if (!gPointerReport || !gPointerVtableReady || !gPointerDevice) return;
+    length = tb710fu_hid_pointer_report(down, x, y, report, sizeof(report));
+    if (length == 0u) return;
+    if (gPointerReportSent && memcmp(report, gLastPointer, length) == 0) return;
+    if (submit_report(gPointerDevice, gBuf->pointerVtable, gPointerReport, report, length) !=
+        kIOReturnSuccess) {
+        return;
+    }
+    memcpy(gLastPointer, report, length);
+    gPointerReportSent = true;
+    __atomic_add_fetch(&gPointerReports, 1u, __ATOMIC_RELAXED);
 }
 
 void touch_submit(const struct tb710fu_track_point *points, int count)
@@ -646,52 +829,129 @@ void touch_loop(void)
 {
     unsigned frames = 0u;
     unsigned errors = 0u;
+    bool firstContactLogged = false;
+    bool waitForLift = false;
+    uint8_t pointerId = 0u;
+    uint16_t pointerX = 0u;
+    uint16_t pointerY = 0u;
+    uint8_t reportBuf[TB710FU_NVT_POINT_REPORT_BYTES];
 
     while (!gStop) {
-        struct tb710fu_nvt_contact blobs[TB710FU_NVT_MAX_CONTACTS];
-        struct tb710fu_track_input tracked[TB710FU_NVT_MAX_CONTACTS];
+        struct tb710fu_nvt_point rawPoints[TB710FU_NVT_MAX_CONTACTS];
         struct tb710fu_track_point points[TB710FU_TRACK_SLOTS];
-        int blobs_count;
+        int count;
         int i;
 
-        if (tb710fu_nvt_read_frame(&gChip, gBuf->frame) != TB710FU_NVT_OK) {
+        if (tb710fu_nvt_read(&gChip, gChip.event_buf, reportBuf, sizeof(reportBuf)) !=
+            TB710FU_NVT_OK) {
             errors++;
+            __atomic_store_n(&gTouchErrors, errors, __ATOMIC_RELAXED);
             if (errors == 1u || (errors % 100u) == 0u)
-                TB710FU_LOG("touch: frame read failed (%u)\n", errors);
+                TB710FU_LOG("touch: point report read failed (%u)\n", errors);
             (void)tb710fu_geni_recover(&gGeni);
             IOSleep(20);
             continue;
         }
-        blobs_count = tb710fu_nvt_core_process(&gBuf->core, gBuf->frame, (int32_t)TB710FU_PANEL_WIDTH,
-                                               (int32_t)TB710FU_PANEL_HEIGHT, blobs,
-                                               (int)TB710FU_NVT_MAX_CONTACTS);
-        if (blobs_count == TB710FU_NVT_ERR_FRAME) {
+        count = tb710fu_nvt_decode_points(reportBuf, sizeof(reportBuf),
+                                          TB710FU_PANEL_WIDTH, TB710FU_PANEL_HEIGHT,
+                                          rawPoints, TB710FU_NVT_MAX_CONTACTS);
+        if (count == TB710FU_NVT_ERR_FRAME) {
             errors++;
+            __atomic_store_n(&gTouchErrors, errors, __ATOMIC_RELAXED);
             if (errors == 1u || (errors % 100u) == 0u)
-                TB710FU_LOG("touch: frame header invalid (%u)\n", errors);
+                TB710FU_LOG("touch: controller recovery/watchdog report (%u)\n", errors);
+            IOSleep(16);
             continue;
         }
-        if (blobs_count < 0) continue;
-        for (i = 0; i < blobs_count; ++i) {
-            tracked[i].x = blobs[i].x;
-            tracked[i].y = blobs[i].y;
-            tracked[i].pressure = blobs[i].peak;
+        if (count < 0) continue;
+
+        /* Tap on a sleeping panel wakes the display cleanly without clicking. */
+        if (count > 0 && tb710fu_backlight_is_off()) {
+            TB710FU_LOG("touch: wake gesture -> backlight ON\n");
+            (void)tb710fu_backlight_power(true);
+            if (auto *root = ::IOService::getPMRootDomain()) {
+                root->requestUserActive(gTouchDevice, "TouchScreen");
+            }
+            waitForLift = true;
+            IOSleep(8);
+            continue;
         }
-        touch_submit(points,
-                     tb710fu_tracker_update(&gTracker, tracked, blobs_count, points,
-                                            (int)TB710FU_TRACK_SLOTS));
+        if (waitForLift) {
+            if (count == 0) waitForLift = false;
+            IOSleep(8);
+            continue;
+        }
+
+        if (count > 0) {
+            __atomic_add_fetch(&gTouchContacts, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gTouchLastX, (uint32_t)rawPoints[0].x, __ATOMIC_RELAXED);
+            __atomic_store_n(&gTouchLastY, (uint32_t)rawPoints[0].y, __ATOMIC_RELAXED);
+            if (!firstContactLogged) {
+                firstContactLogged = true;
+                TB710FU_LOG("touch: first contact count=%d id=%u x=%u y=%u\n",
+                            count, (unsigned)rawPoints[0].id,
+                            (unsigned)rawPoints[0].x, (unsigned)rawPoints[0].y);
+            }
+        }
+
+        const int clampedCount = count > (int)TB710FU_TRACK_SLOTS ? (int)TB710FU_TRACK_SLOTS : count;
+        for (i = 0; i < clampedCount; ++i) {
+            points[i].id = rawPoints[i].id;
+            points[i].x = (int32_t)rawPoints[i].x;
+            points[i].y = (int32_t)rawPoints[i].y;
+            points[i].pressure = 1;
+        }
+        touch_submit(points, clampedCount);
+
+        /* Absolute mouse pointer for macOS desktop tap/click/drag. */
+        if (pointerId != 0u) {
+            int slot = -1;
+            for (i = 0; i < clampedCount; ++i) {
+                if (rawPoints[i].id == pointerId) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0) {
+                pointer_submit(0, pointerX, pointerY);
+                pointerId = 0u;
+                waitForLift = (clampedCount != 0);
+            } else {
+                const uint16_t px = (uint16_t)(((uint32_t)rawPoints[slot].x * TB710FU_HID_POINTER_MAX) /
+                                               TB710FU_HID_TOUCH_LOGICAL_X);
+                const uint16_t py = (uint16_t)(((uint32_t)rawPoints[slot].y * TB710FU_HID_POINTER_MAX) /
+                                               TB710FU_HID_TOUCH_LOGICAL_Y);
+                if (px != pointerX || py != pointerY) {
+                    pointerX = px;
+                    pointerY = py;
+                    pointer_submit(1, pointerX, pointerY);
+                }
+            }
+        } else if (clampedCount > 0) {
+            const uint16_t px = (uint16_t)(((uint32_t)rawPoints[0].x * TB710FU_HID_POINTER_MAX) /
+                                           TB710FU_HID_TOUCH_LOGICAL_X);
+            const uint16_t py = (uint16_t)(((uint32_t)rawPoints[0].y * TB710FU_HID_POINTER_MAX) /
+                                           TB710FU_HID_TOUCH_LOGICAL_Y);
+            pointerX = px;
+            pointerY = py;
+            /* Place cursor first, then assert button 1 after 1 ms so WindowServer
+             * keeps move and click distinct. */
+            pointer_submit(0, pointerX, pointerY);
+            IOSleep(1);
+            pointer_submit(1, pointerX, pointerY);
+            pointerId = rawPoints[0].id;
+        }
 
         frames++;
+        __atomic_store_n(&gTouchFrames, frames, __ATOMIC_RELAXED);
         if (gOptions.frame_limit && frames >= (unsigned)gOptions.frame_limit) {
             TB710FU_LOG("touch: frame limit %u reached, stopping the loop\n", frames);
             break;
         }
-        if (gOptions.verbose) {
-            struct tb710fu_nvt_peek peek;
-
-            if (tb710fu_nvt_frame_parse(gBuf->frame, TB710FU_NVT_READ_BYTES, &peek) == 1)
-                TB710FU_LOG("touch: frame %u counter=%u type=%u blobs=%d\n", frames,
-                            peek.counter, peek.type, blobs_count);
+        if (gOptions.verbose && (frames <= 3u || (frames % 250u) == 0u)) {
+            TB710FU_LOG("touch: frame %u contacts=%d hdr=%02x %02x %02x %02x %02x %02x\n",
+                        frames, count, reportBuf[0], reportBuf[1], reportBuf[2],
+                        reportBuf[3], reportBuf[4], reportBuf[5]);
         }
         IOSleep(8);
     }
@@ -711,14 +971,23 @@ void touch_start(void)
         TB710FU_LOG("touch: chip context rejected\n");
         return;
     }
+    unsigned activeMode = 0u;
     if (tb710fu_nvt_identify(&gChip, 0) != TB710FU_NVT_OK) {
-        TB710FU_LOG("touch: NT36532 did not answer at 0x%06x (id %02x %02x %02x %02x %02x %02x)\n",
-                    TB710FU_NVT_CHIP_VER_TRIM, gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3],
-                    gChip.id[4], gChip.id[5]);
-        return;
+        TB710FU_LOG("touch: mode 0 id mismatch (%02x %02x %02x %02x %02x %02x), retrying mode 3\n",
+                    gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3], gChip.id[4], gChip.id[5]);
+        activeMode = TB710FU_SPI_MODE_CPOL | TB710FU_SPI_MODE_CPHA;
+        (void)tb710fu_geni_setup(&gGeni, activeMode, TB710FU_TS_CS);
+        if (tb710fu_nvt_identify(&gChip, 0) != TB710FU_NVT_OK) {
+            TB710FU_LOG("touch: NT36532 did not answer at 0x%06x (id %02x %02x %02x %02x %02x %02x)\n",
+                        TB710FU_NVT_CHIP_VER_TRIM, gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3],
+                        gChip.id[4], gChip.id[5]);
+            return;
+        }
     }
-    TB710FU_LOG("touch: NT36532 id %02x %02x %02x %02x %02x %02x buffer=0x%06x\n", gChip.id[0],
-                gChip.id[1], gChip.id[2], gChip.id[3], gChip.id[4], gChip.id[5], gChip.event_buf);
+    __atomic_store_n(&gTouchSpiMode, activeMode ? 3u : 0u, __ATOMIC_RELAXED);
+    TB710FU_LOG("touch: NT36532 mode=%u id %02x %02x %02x %02x %02x %02x buffer=0x%06x\n",
+                activeMode ? 3u : 0u, gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3],
+                gChip.id[4], gChip.id[5], gChip.event_buf);
 
     if (!ensure_hid_family()) return;
     gHidResource = wait_for_hid_resource(5000u);
@@ -727,7 +996,7 @@ void touch_start(void)
         return;
     }
     gTouchDevice = create_hid_device("TB710FU Touchscreen", 0x0Du, 0x04u, 0x17EFu, 0x0001u,
-                                     gBuf->touchVtable, true);
+                                     gBuf->touchVtable, kHidTouch);
     if (!gTouchDevice) return;
     if (!start_hid_device(gTouchDevice, "TB710FU Touchscreen")) {
         gTouchDevice->release();
@@ -740,6 +1009,23 @@ void touch_start(void)
         TB710FU_LOG("touch: report buffer allocation failed\n");
         return;
     }
+
+    /* Register absolute desktop pointer (Mouse 0x01/0x02) alongside digitizer
+     * so single-finger tap/click/drag works directly in macOS WindowServer. */
+    gPointerDevice = create_hid_device("TB710FU Pointer", 0x01u, 0x02u, 0x17EFu, 0x0003u,
+                                       gBuf->pointerVtable, kHidPointer);
+    if (gPointerDevice) {
+        if (start_hid_device(gPointerDevice, "TB710FU Pointer")) {
+            gPointerReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_POINTER_BYTES,
+                                                                    kIODirectionNone);
+            memset(gLastPointer, 0, sizeof(gLastPointer));
+            gPointerReportSent = false;
+        } else {
+            gPointerDevice->release();
+            gPointerDevice = nullptr;
+        }
+    }
+
     tb710fu_nvt_core_reset(&gBuf->core);
     tb710fu_tracker_init(&gTracker, (int32_t)TB710FU_HID_TOUCH_LOGICAL_X,
                          (int32_t)TB710FU_HID_TOUCH_LOGICAL_Y);
@@ -757,7 +1043,9 @@ void touch_start(void)
      * itself with thread_terminate(). */
     thread_deallocate(gTouchThread);
     gTouchThread = nullptr;
-    TB710FU_LOG("touch: frame thread running\n");
+    __atomic_store_n(&gTouchReady, 1u, __ATOMIC_RELEASE);
+    TB710FU_LOG("touch: point-report thread running (pointer=%u)\n",
+                gPointerDevice ? 1u : 0u);
 }
 
 /* ---- key path ---- */
@@ -787,15 +1075,77 @@ void keys_submit(unsigned keys)
 
 void keys_loop(void)
 {
+    uint8_t prevStable = 0u;
+    uint64_t pwrDownNs = 0u;
+    uint64_t pwrSleepDeadlineNs = 0u;
+    bool pwrSwallowed = false;
+
     while (!gStop) {
         uint8_t pressed = 0u;
+        const uint64_t now = now_ns();
+
+        if (pwrSleepDeadlineNs != 0u && now >= pwrSleepDeadlineNs) {
+            pwrSleepDeadlineNs = 0u;
+            if (!tb710fu_backlight_is_off()) {
+                TB710FU_LOG("keys: power short-press -> backlight OFF\n");
+                if (tb710fu_backlight_power(false)) {
+                    __atomic_add_fetch(&gKeySleeps, 1u, __ATOMIC_RELAXED);
+                }
+            }
+        }
 
         if (tb710fu_keys_sample(&gSpmi, &gKeys, &pressed) == 0) {
             /* Two identical 10 ms samples cover the 15 ms debounce the board
              * DTS declares. Repeat is left to macOS: the HID event driver
              * generates it while a Consumer usage stays set. */
             (void)tb710fu_key_filter_step(&gKeyFilter, pressed, 0u, 0u);
-            keys_submit(tb710fu_keys_hid_bits(gKeyFilter.stable));
+            const uint8_t cur = gKeyFilter.stable;
+            const uint8_t rising = (uint8_t)(cur & ~prevStable);
+            const uint8_t falling = (uint8_t)(prevStable & ~cur);
+
+            if (rising & TB710FU_KEY_SAMPLE_VOLUME_UP) {
+                __atomic_add_fetch(&gKeyVolUpPresses, 1u, __ATOMIC_RELAXED);
+                TB710FU_LOG("keys: vol_up down\n");
+            }
+            if (rising & TB710FU_KEY_SAMPLE_VOLUME_DOWN) {
+                __atomic_add_fetch(&gKeyVolDownPresses, 1u, __ATOMIC_RELAXED);
+                TB710FU_LOG("keys: vol_down down\n");
+            }
+            if (rising & TB710FU_KEY_SAMPLE_POWER) {
+                __atomic_add_fetch(&gKeyPowerPresses, 1u, __ATOMIC_RELAXED);
+                pwrSleepDeadlineNs = 0u;
+                if (tb710fu_backlight_is_off()) {
+                    pwrSwallowed = true;
+                    TB710FU_LOG("keys: power down (asleep) -> wake + backlight ON\n");
+                    (void)tb710fu_backlight_power(true);
+                    if (auto *root = ::IOService::getPMRootDomain()) {
+                        root->requestUserActive(gKeysDevice, "PowerButton");
+                    }
+                    __atomic_add_fetch(&gKeyWakes, 1u, __ATOMIC_RELAXED);
+                } else {
+                    pwrSwallowed = false;
+                    pwrDownNs = now;
+                    TB710FU_LOG("keys: power down (awake)\n");
+                }
+            }
+            if (falling & TB710FU_KEY_SAMPLE_POWER) {
+                const uint64_t heldMs = pwrDownNs ? ((now - pwrDownNs) / 1000000ull) : 0ull;
+                TB710FU_LOG("keys: power up held=%llums swallowed=%u bl_off=%u\n",
+                            (unsigned long long)heldMs, pwrSwallowed ? 1u : 0u,
+                            tb710fu_backlight_is_off() ? 1u : 0u);
+                if (!pwrSwallowed && heldMs > 0ull && heldMs < 1500ull && !tb710fu_backlight_is_off()) {
+                    /* Give macOS 600 ms to act on CONSUMER_POWER via Display PM;
+                     * if the backlight is still on after that, extinguish it directly. */
+                    pwrSleepDeadlineNs = now + 600000000ull;
+                }
+                pwrSwallowed = false;
+                pwrDownNs = 0u;
+            }
+
+            uint8_t hidSample = cur;
+            if (pwrSwallowed) hidSample = (uint8_t)(hidSample & ~TB710FU_KEY_SAMPLE_POWER);
+            keys_submit(tb710fu_keys_hid_bits(hidSample));
+            prevStable = cur;
         }
         IOSleep(TB710FU_KEY_POLL_MS);
     }
@@ -837,7 +1187,7 @@ void keys_start(void)
         return;
     }
     gKeysDevice = create_hid_device("TB710FU Keys", 0x01u, 0x06u, 0x17EFu, 0x0002u, gBuf->keysVtable,
-                                    false);
+                                    kHidKeys);
     if (!gKeysDevice) return;
     if (!start_hid_device(gKeysDevice, "TB710FU Keys")) {
         gKeysDevice->release();
@@ -859,10 +1209,63 @@ void keys_start(void)
     }
     thread_deallocate(gKeysThread);
     gKeysThread = nullptr;
+    __atomic_store_n(&gKeysReady, 1u, __ATOMIC_RELEASE);
     TB710FU_LOG("keys: poll thread running\n");
 }
 
 } /* namespace */
+
+extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value)
+{
+    IOLock *lock = __atomic_load_n(&gQupVoteLock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+        IOLock *fresh = IOLockAlloc();
+        if (!fresh) return UINT32_MAX;
+        IOLock *expected = nullptr;
+        if (__atomic_compare_exchange_n(&gQupVoteLock, &expected, fresh, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            lock = fresh;
+        } else {
+            IOLockFree(fresh);
+            lock = expected;
+        }
+    }
+    IOLockLock(lock);
+    if (!gQupVote.va && !map_region(TB710FU_GCC_QUP1_VOTE_BASE, 0x1000u, gQupVote)) {
+        IOLockUnlock(lock);
+        return UINT32_MAX;
+    }
+    const uint32_t prev = rd32(gQupVote, TB710FU_GCC_QUP1_VOTE_OFF);
+    if (mask != 0u && prev != UINT32_MAX) {
+        const uint32_t next = (prev & ~mask) | (value & mask);
+        if (next != prev) {
+            wr32(gQupVote, TB710FU_GCC_QUP1_VOTE_OFF, next);
+        }
+    }
+    IOLockUnlock(lock);
+    return prev;
+}
+
+extern "C" void tb710fu_input_report(void)
+{
+    printf("TB710FU Input: touch_ready=%u mode=%u frames=%u errors=%u contacts=%u last=%u,%u ptr=%u "
+           "keys_ready=%u pwr=%u wakes=%u sleeps=%u vol_up=%u vol_down=%u bl_off=%u\n",
+           __atomic_load_n(&gTouchReady, __ATOMIC_RELAXED),
+           __atomic_load_n(&gTouchSpiMode, __ATOMIC_RELAXED),
+           __atomic_load_n(&gTouchFrames, __ATOMIC_RELAXED),
+           __atomic_load_n(&gTouchErrors, __ATOMIC_RELAXED),
+           __atomic_load_n(&gTouchContacts, __ATOMIC_RELAXED),
+           __atomic_load_n(&gTouchLastX, __ATOMIC_RELAXED),
+           __atomic_load_n(&gTouchLastY, __ATOMIC_RELAXED),
+           __atomic_load_n(&gPointerReports, __ATOMIC_RELAXED),
+           __atomic_load_n(&gKeysReady, __ATOMIC_RELAXED),
+           __atomic_load_n(&gKeyPowerPresses, __ATOMIC_RELAXED),
+           __atomic_load_n(&gKeyWakes, __ATOMIC_RELAXED),
+           __atomic_load_n(&gKeySleeps, __ATOMIC_RELAXED),
+           __atomic_load_n(&gKeyVolUpPresses, __ATOMIC_RELAXED),
+           __atomic_load_n(&gKeyVolDownPresses, __ATOMIC_RELAXED),
+           tb710fu_backlight_is_off() ? 1u : 0u);
+}
 
 /* ---- entry point used by the boot-time service list ---- */
 
@@ -877,6 +1280,11 @@ void keys_start(void)
  * tb710fu_ethernet_probe() only spawns ethernetWorker(). */
 void input_worker(void *, wait_result_t)
 {
+    /* Let CDC COM5 enumerate before probing QUP1/SPMI/I2C so every step logs live. */
+    IOSleep(3500);
+
+    tb710fu_backlight_init();
+
     if (gOptions.touch_stage != (int)TB710FU_TOUCH_OFF) {
         if (!touch_prepare()) {
             TB710FU_LOG("touch: stopped at stage %d (snapshot)\n", gOptions.touch_stage);
@@ -901,9 +1309,11 @@ extern "C" int tb710fu_input_start(void)
     const char *boot;
     const char *error = nullptr;
     thread_t thread = nullptr;
+    int blEnabled = 1;
 
     tb710fu_input_options_default(&gOptions);
     gStop = 0;
+    PE_parse_boot_argn("tb710fu-backlight", &blEnabled, sizeof(blEnabled));
     boot = PE_boot_args();
     if (boot && boot[0]) {
         tb710fu_input_bootargs(boot, &gOptions, &error);
@@ -934,13 +1344,14 @@ extern "C" int tb710fu_input_start(void)
             gOptions.frame_limit = value > 100000 ? 100000 : value;
     }
 
-    TB710FU_LOG("options touch=%d keys=%d fuse=%d irq=%d verbose=%d frames=%d\n",
-                gOptions.touch_stage, gOptions.keys_stage, gOptions.fuse_probe, gOptions.use_irq,
-                gOptions.verbose, gOptions.frame_limit);
+    TB710FU_LOG("options touch=%d keys=%d backlight=%d fuse=%d irq=%d verbose=%d frames=%d\n",
+                gOptions.touch_stage, gOptions.keys_stage, blEnabled, gOptions.fuse_probe,
+                gOptions.use_irq, gOptions.verbose, gOptions.frame_limit);
 
     if (gOptions.touch_stage == (int)TB710FU_TOUCH_OFF &&
-        gOptions.keys_stage == (int)TB710FU_KEYS_OFF) {
-        TB710FU_LOG("disabled (boot with tb710fu-touch=1..3 / tb710fu-keys=1)\n");
+        gOptions.keys_stage == (int)TB710FU_KEYS_OFF &&
+        blEnabled == 0) {
+        TB710FU_LOG("disabled (boot with tb710fu-touch=1..3 / tb710fu-keys=1 / tb710fu-backlight=1)\n");
         return 0;
     }
 

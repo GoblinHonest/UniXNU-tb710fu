@@ -121,10 +121,43 @@ const uint8_t tb710fu_hid_keys_descriptor[] = {
     HID_END_COLLECTION,
 };
 
+const uint8_t tb710fu_hid_pointer_descriptor[] = {
+    /* Absolute desktop pointer (Mouse 0x01/0x02): left button (1 bit) + 7 pad +
+     * absolute X/Y (16-bit each, 0..32767) = 5 bytes, no Report ID. Matches
+     * AppleUserHIDDrivers Mouse/Pointer personality on macOS 27.3. */
+    HID_USAGE_PAGE, HID_PAGE_DESKTOP,
+    HID_USAGE, 0x02u,                            /* Mouse */
+    HID_COLLECTION, 0x01u,                       /* Application */
+    HID_USAGE, 0x01u,                            /* Pointer */
+    HID_COLLECTION, 0x00u,                       /* Physical */
+    HID_USAGE_PAGE, 0x09u,                       /* Button */
+    HID_USAGE, 0x01u,                            /* Button 1 (Left) */
+    HID_LOGICAL_MIN, 0x00u,
+    HID_LOGICAL_MAX, 0x01u,
+    HID_REPORT_SIZE, 1u,
+    HID_REPORT_COUNT, 1u,
+    HID_INPUT, INPUT_DATA_VAR_ABS,
+    HID_REPORT_SIZE, 7u,
+    HID_REPORT_COUNT, 1u,
+    HID_INPUT, INPUT_CONST_VAR_ABS,
+    HID_USAGE_PAGE, HID_PAGE_DESKTOP,
+    HID_USAGE, DESKTOP_X,
+    HID_USAGE, DESKTOP_Y,
+    HID_LOGICAL_MIN, 0x00u,
+    0x26u, 0xFFu, 0x7Fu,                         /* Logical Maximum 32767 */
+    HID_REPORT_SIZE, 16u,
+    HID_REPORT_COUNT, 2u,
+    HID_INPUT, INPUT_DATA_VAR_ABS,
+    HID_END_COLLECTION,
+    HID_END_COLLECTION,
+};
+
 const unsigned tb710fu_hid_touch_descriptor_bytes =
     (unsigned)(sizeof(tb710fu_hid_touch_descriptor) / sizeof(tb710fu_hid_touch_descriptor[0]));
 const unsigned tb710fu_hid_keys_descriptor_bytes =
     (unsigned)(sizeof(tb710fu_hid_keys_descriptor) / sizeof(tb710fu_hid_keys_descriptor[0]));
+const unsigned tb710fu_hid_pointer_descriptor_bytes =
+    (unsigned)(sizeof(tb710fu_hid_pointer_descriptor) / sizeof(tb710fu_hid_pointer_descriptor[0]));
 
 /* ---- bit writer ---- */
 
@@ -195,6 +228,20 @@ unsigned tb710fu_hid_key_report(unsigned keys, uint8_t *report, size_t bytes)
     if (!report || bytes < TB710FU_HID_KEY_BYTES) return 0;
     report[0] = (uint8_t)(keys & 0x7u);
     return TB710FU_HID_KEY_BYTES;
+}
+
+unsigned tb710fu_hid_pointer_report(int down, uint16_t x, uint16_t y,
+                                    uint8_t *report, size_t bytes)
+{
+    if (!report || bytes < TB710FU_HID_POINTER_BYTES) return 0;
+    if (x > TB710FU_HID_POINTER_MAX) x = TB710FU_HID_POINTER_MAX;
+    if (y > TB710FU_HID_POINTER_MAX) y = TB710FU_HID_POINTER_MAX;
+    report[0] = down ? 1u : 0u;
+    report[1] = (uint8_t)(x & 0xFFu);
+    report[2] = (uint8_t)(x >> 8);
+    report[3] = (uint8_t)(y & 0xFFu);
+    report[4] = (uint8_t)(y >> 8);
+    return TB710FU_HID_POINTER_BYTES;
 }
 
 /* ---- descriptor interpreter (host tests and the probe's self-check) ---- */

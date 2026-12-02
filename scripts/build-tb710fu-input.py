@@ -40,6 +40,8 @@ TARGET = 'arm64e-apple-ios27.0'
 C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuInputConfig.c',
     'Tb710fuGeni.c',
+    'GeniI2c.c',
+    'Tb710fuBacklightCore.c',
     'Tb710fuNvt.c',
     'Tb710fuNvtFirmware.c',
     'Tb710fuTracker.c',
@@ -47,12 +49,15 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuSpmi.c',
     'Tb710fuKeys.c',
 )]
-CPP_SOURCES = [PACKAGE / 'Tb710fuInputProbe.cpp']
+CPP_SOURCES = [PACKAGE / name for name in (
+    'Tb710fuInputProbe.cpp',
+    'Tb710fuBacklightPm.cpp',
+)]
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
-    'Tb710fuInput.h', 'Tb710fuMem.h', 'Tb710fuGeni.h', 'Tb710fuNvt.h',
-    'Tb710fuNvtFirmware.h', 'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h',
-    'Tb710fuKeys.h',
+    'Tb710fuInput.h', 'Tb710fuMem.h', 'Tb710fuGeni.h', 'GeniI2c.h',
+    'Tb710fuBacklightCore.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
+    'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
 )]
 
 # The table is generated from this image; check-tb710fu-input-host.py re-proves it.

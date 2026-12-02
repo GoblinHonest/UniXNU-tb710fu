@@ -91,7 +91,7 @@
 #define TB710FU_GENI_M_CMD_ABORT          (1u << 1)
 #define TB710FU_GENI_M_CMD_TX_ONLY        1u
 #define TB710FU_GENI_M_CMD_RX_ONLY        2u
-#define TB710FU_GENI_M_CMD_TX_RX          3u
+#define TB710FU_GENI_M_CMD_TX_RX          (TB710FU_GENI_M_CMD_TX_ONLY | TB710FU_GENI_M_CMD_RX_ONLY)
 #define TB710FU_GENI_TRANS_LEN_MASK       0xFFFFFFu
 #define TB710FU_GENI_WORD_LEN_MIN         4u
 #define TB710FU_GENI_CPHA_BIT             (1u << 0)

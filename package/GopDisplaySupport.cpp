@@ -536,6 +536,13 @@ extern "C" uint32_t native_legacy_surface_planes(OSObject *surface)
     return (uint32_t)surfaceField(surface, TB710FU_GOP_SURFACE_PLANES, TB710FU_GOP_SURFACE_PLANES_WIDTH);
 }
 
+extern "C" bool tb710fu_backlight_power(bool on);
+
+namespace {
+volatile uintptr_t gBootScanoutVa = 0;
+uint64_t gBootScanoutBytes = 0;
+}
+
 extern "C" bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryMap *mapping,
                                                    uint32_t width, uint32_t height)
 {
@@ -545,7 +552,36 @@ extern "C" bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryM
     uint32_t sample = 0;
     PE_parse_boot_argn("tb710fu-gop-sample", &sample, sizeof(sample));
     __atomic_store_n(&gPixelSampleEnabled, sample == 1, __ATOMIC_RELAXED);
+    gBootScanoutBytes = (uint64_t)mapping->getLength();
+    __atomic_store_n(&gBootScanoutVa, (uintptr_t)mapping->getVirtualAddress(), __ATOMIC_RELEASE);
     return mapping->getVirtualAddress() != 0 && mapping->getLength() != 0;
+}
+
+extern "C" void tb710fu_gop_blank_now(void)
+{
+    const uintptr_t va = __atomic_load_n(&gBootScanoutVa, __ATOMIC_ACQUIRE);
+    const uint64_t bytes = gBootScanoutBytes;
+    if (!va || !bytes || (bytes & 3u) != 0) {
+        return;
+    }
+    volatile uint32_t *pixels = reinterpret_cast<volatile uint32_t *>(va);
+    const uint64_t count = bytes / 4u;
+    for (uint64_t i = 0; i < count; ++i) {
+        pixels[i] = 0xff000000u;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+extern "C" void native_legacy_power_transition(bool on)
+{
+    static int lastState = -1;
+    const int next = on ? 1 : 0;
+    if (lastState == next) {
+        return;
+    }
+    lastState = next;
+    printf("TB710FU GopDisplay: pm transition -> %s\n", on ? "ON" : "OFF");
+    (void)tb710fu_backlight_power(on);
 }
 
 extern "C" void native_legacy_registration_observed(IOService *display)

@@ -73,6 +73,7 @@
 #define TB710FU_NVT_ROWS             40u
 #define TB710FU_NVT_NODES            (TB710FU_NVT_COLUMNS * TB710FU_NVT_ROWS)
 #define TB710FU_NVT_MAX_CONTACTS     10u
+#define TB710FU_NVT_POINT_REPORT_BYTES 108u /* stock TB710FU POINT_DATA_LEN, including trailer */
 #define TB710FU_NVT_MAX_PEAKS        16u
 #define TB710FU_NVT_COORD_UNITS      16   /* sub-pixel fixed point for centroids */
 
@@ -89,6 +90,16 @@
 #define TB710FU_NVT_ERR_TIMEOUT      (-110)
 #define TB710FU_NVT_ERR_STATE        (-75)
 #define TB710FU_NVT_ERR_FW           (-42)   /* firmware header inconsistent */
+
+struct tb710fu_nvt_point {
+    uint8_t id;
+    uint16_t x;
+    uint16_t y;
+};
+
+int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
+                              unsigned width, unsigned height,
+                              struct tb710fu_nvt_point *points, size_t capacity);
 
 /* One SPI transaction. The driver gives this to GENI; the host tests provide
  * a model. `len` covers the whole transaction including the command byte. */

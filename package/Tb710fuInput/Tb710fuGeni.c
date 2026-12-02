@@ -24,10 +24,10 @@ static void geni_set_bits(struct tb710fu_geni_spi *spi, uint32_t offset, uint32_
 
 static void geni_irq_clear_all(struct tb710fu_geni_spi *spi)
 {
+    if (spi->poll_only) geni_write(spi, TB710FU_GENI_IRQ_EN, 0u);
     geni_write(spi, TB710FU_GENI_GSI_EVENT_EN, 0u);
     geni_write(spi, TB710FU_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
     geni_write(spi, TB710FU_GENI_S_IRQ_CLEAR, 0xFFFFFFFFu);
-    geni_write(spi, TB710FU_GENI_IRQ_EN, 0xFFFFFFFFu);
 }
 
 static unsigned geni_bytes_per_word(const struct tb710fu_geni_spi *spi)
@@ -185,16 +185,12 @@ int tb710fu_geni_init(struct tb710fu_geni_spi *spi)
         return TB710FU_GENI_ERR_NODEV;
     }
 
-    /* geni_se_init: drop stale interrupts, enable the core clock, release
-     * force-default and output controls. */
+    /* Keep the SPI firmware and pin state inherited from the boot loader.
+     * Do not force the serial engine back to its default state. */
     geni_irq_clear_all(spi);
     geni_set_bits(spi, TB710FU_GENI_CGC_CTRL, TB710FU_GENI_DEFAULT_CGC);
     geni_set_bits(spi, TB710FU_GENI_DMA_GENERAL_CFG, 0x0Fu);
     geni_write(spi, TB710FU_GENI_OUTPUT_CTRL, TB710FU_GENI_DEFAULT_OUTPUT_CTRL);
-    geni_write(spi, TB710FU_GENI_FORCE_DEFAULT, TB710FU_GENI_FORCE_DEFAULT_BIT);
-    geni_set_bits(spi, TB710FU_GENI_IRQ_EN,
-                  TB710FU_GENI_IRQ_M | TB710FU_GENI_IRQ_S |
-                      TB710FU_GENI_IRQ_DMA_TX | TB710FU_GENI_IRQ_DMA_RX);
     {
         uint32_t mode = geni_read(spi, TB710FU_GENI_DMA_MODE_EN);
 
@@ -239,8 +235,11 @@ int tb710fu_geni_init(struct tb710fu_geni_spi *spi)
     spi->last_cs = 0;
     spi->last_result = TB710FU_GENI_OK;
     spi->snap_valid = 0;
-    /* polled completion: no engine interrupt reaches the GIC. */
-    if (spi->poll_only == 1) geni_write(spi, TB710FU_GENI_IRQ_EN, 0u);
+    /* Expose interrupts only after setup, and only with an interrupt consumer. */
+    if (!spi->poll_only)
+        geni_set_bits(spi, TB710FU_GENI_IRQ_EN,
+                      TB710FU_GENI_IRQ_M | TB710FU_GENI_IRQ_S |
+                          TB710FU_GENI_IRQ_DMA_TX | TB710FU_GENI_IRQ_DMA_RX);
     spi->state = TB710FU_GENI_IDLE;
     return TB710FU_GENI_OK;
 }
@@ -297,7 +296,7 @@ int tb710fu_geni_set_clock(struct tb710fu_geni_spi *spi, unsigned speed_hz,
     geni_write(spi, TB710FU_GENI_SER_M_CLK_CFG,
                ((uint32_t)divider << TB710FU_GENI_CLK_DIV_SHIFT) |
                    TB710FU_GENI_SER_CLK_EN);
-    spi->cur_speed_hz = speed_hz;
+    spi->cur_speed_hz = (unsigned)(source_hz / (divider * spi->oversampling));
     return TB710FU_GENI_OK;
 }
 
@@ -357,7 +356,7 @@ static void geni_handle_rx(struct tb710fu_geni_spi *spi)
     if (bytes_per_word == 0u) return;
     status = geni_read(spi, TB710FU_GENI_RX_FIFO_STATUS);
     bytes = (size_t)(status & TB710FU_GENI_RX_WC_MASK) * bytes_per_word;
-    if ((status & TB710FU_GENI_RX_LAST) != 0u) {
+    if (bytes && (status & TB710FU_GENI_RX_LAST) != 0u) {
         unsigned valid = (status >> TB710FU_GENI_RX_LAST_VALID_SHIFT) &
                          TB710FU_GENI_RX_LAST_VALID_MASK;
 
@@ -506,27 +505,26 @@ int tb710fu_geni_transfer(struct tb710fu_geni_spi *spi, const uint8_t *tx,
     for (spin = 0u; spin < spi->poll_limit; ++spin) {
         uint32_t irq = geni_read(spi, TB710FU_GENI_M_IRQ_STATUS);
 
-        if (irq == 0u) {
-            if (spi->io.delay_us) spi->io.delay_us(spi->io.ctx, 1u);
-            continue;
-        }
-        geni_write(spi, TB710FU_GENI_M_IRQ_CLEAR, irq);
         if ((irq & TB710FU_GENI_M_ERRORS) != 0u) {
             status = TB710FU_GENI_ERR_IO;
             break;
         }
-        if ((irq & (TB710FU_GENI_M_RX_FIFO_WATERMARK | TB710FU_GENI_M_RX_FIFO_LAST)) != 0u)
+        if (spi->xfer_rx_left)
             geni_handle_rx(spi);
-        if ((irq & TB710FU_GENI_M_TX_FIFO_WATERMARK) != 0u && spi->xfer_tx)
-            (void)geni_handle_tx(spi);
         if ((irq & TB710FU_GENI_M_CMD_DONE) != 0u) {
-            if (spi->xfer_rx && spi->xfer_rx_left) geni_handle_rx(spi);
+            geni_write(spi, TB710FU_GENI_M_IRQ_CLEAR, irq);
             status = (spi->xfer_tx_left || spi->xfer_rx_left)
                          ? TB710FU_GENI_ERR_IO
                          : TB710FU_GENI_OK;
             if (spi->xfer_tx_left) geni_write(spi, TB710FU_GENI_TX_WATERMARK, 0u);
             break;
         }
+        if (spi->xfer_tx_left)
+            (void)geni_handle_tx(spi);
+        if (irq)
+            geni_write(spi, TB710FU_GENI_M_IRQ_CLEAR, irq);
+        if (spi->io.delay_us)
+            spi->io.delay_us(spi->io.ctx, 1u);
     }
 
     if (status != TB710FU_GENI_OK) {

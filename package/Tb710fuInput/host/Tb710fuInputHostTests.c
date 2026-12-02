@@ -77,6 +77,8 @@ struct geni_model {
     size_t cmd_len;
     unsigned fuse_reads;
     unsigned reads;
+    unsigned irq_enables;
+    int mask_watermarks;
     int no_completion;
     int cancel_ack;
     unsigned delay_us;
@@ -132,7 +134,7 @@ static uint32_t model_read(void *ctx, uint32_t offset)
         return model->regs[offset / 4];
     case TB710FU_GENI_M_IRQ_STATUS:
         if (!model->no_completion) model_complete(model);
-        return model->irq;
+        return model->mask_watermarks ? model->irq & TB710FU_GENI_M_CMD_DONE : model->irq;
     case TB710FU_GENI_TX_FIFO_STATUS:
         return (uint32_t)model->tx_count;
     case TB710FU_GENI_RX_FIFO_STATUS: {
@@ -165,6 +167,7 @@ static void model_write(void *ctx, uint32_t offset, uint32_t value)
 {
     struct geni_model *model = model_of(ctx);
 
+    if (offset == TB710FU_GENI_IRQ_EN && value != 0u) model->irq_enables++;
     switch (offset) {
     case TB710FU_GENI_TX_FIFO:
         if (model->tx_count < 256) model->tx[model->tx_count++] = value;
@@ -264,6 +267,7 @@ static void test_geni(void)
     CHECK_EQ(tb710fu_geni_init(&spi), TB710FU_GENI_OK);
     CHECK_EQ(spi.state, TB710FU_GENI_IDLE);
     CHECK_EQ(model.regs[TB710FU_GENI_IRQ_EN / 4], 0u);   /* polled: no interrupt */
+    CHECK_EQ(model.irq_enables, 0u);                     /* including during setup */
     CHECK_EQ(model.regs[TB710FU_GENI_RX_WATERMARK / 4], 13u);
     CHECK_EQ(tb710fu_geni_set_clock(&spi, 9600000u, 19200000u, 0u), TB710FU_GENI_OK);
     CHECK_EQ(model.regs[TB710FU_GENI_SER_M_CLK_CFG / 4],
@@ -277,7 +281,9 @@ static void test_geni(void)
 
     /* Full duplex loopback: what went into the FIFO comes back byte for byte. */
     memset(rx, 0, sizeof(rx));
+    model.mask_watermarks = 1;
     CHECK_EQ(tb710fu_geni_transfer(&spi, tx, rx, sizeof(tx), 0), TB710FU_GENI_OK);
+    CHECK_EQ(model.cmd_opcode, 3);  /* SM8650 driver composes the TX and RX bits */
     CHECK_EQ(memcmp(tx, rx, sizeof(tx)), 0);
     CHECK_EQ(spi.state, TB710FU_GENI_IDLE);
     CHECK_EQ(model.regs[TB710FU_GENI_SPI_WORD_LEN / 4],
@@ -414,6 +420,24 @@ static void test_nvt(void)
              TB710FU_NVT_OK);
     CHECK_EQ(tb710fu_nvt_chip_init(&chip, &bus, scratch, 2u, rx, sizeof(rx)),
              TB710FU_NVT_ERR_PARAM);
+
+    {
+        uint8_t report[TB710FU_NVT_POINT_REPORT_BYTES] = {
+            0x09, 0x7c, 0xf6, 0x4e, 0x16, 1, /* finger 1 approaches lower-right corner */
+            0x0a, 0, 0, 0, 0, 1,             /* duplicated ID */
+            0x11, 0x7d, 0, 0, 0, 1,          /* finger 2 is outside the panel */
+            0x01, 0, 0, 0, 0, 1,             /* ID zero is invalid */
+        };
+        struct tb710fu_nvt_point points[TB710FU_NVT_MAX_CONTACTS];
+        CHECK_EQ(tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u,
+                                           points, TB710FU_NVT_MAX_CONTACTS), 1);
+        CHECK_EQ(points[0].id, 1u);
+        CHECK_EQ(points[0].x, 3199u);
+        CHECK_EQ(points[0].y, 1999u);
+        memset(report, 0x77, 6);
+        CHECK_EQ(tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u,
+                                           points, TB710FU_NVT_MAX_CONTACTS), TB710FU_NVT_ERR_FRAME);
+    }
 
     /* Page-select + write + read round trip across a chunk boundary. */
     for (i = 0; i < sizeof(data); ++i) data[i] = (uint8_t)(0x40u + i);
@@ -704,6 +728,21 @@ static void test_hid(void)
                                     sizeof(keys)), 1u);
     CHECK_EQ(keys[0], 0x05u);
     CHECK_EQ(tb710fu_hid_key_report(TB710FU_HID_KEY_POWER, keys, 0u), 0u);
+
+    {
+        uint8_t ptr[TB710FU_HID_POINTER_BYTES];
+        CHECK_EQ(tb710fu_hid_report_bits(tb710fu_hid_pointer_descriptor,
+                                         tb710fu_hid_pointer_descriptor_bytes, 0u),
+                 TB710FU_HID_POINTER_BYTES * 8u);
+        CHECK_EQ(tb710fu_hid_pointer_report(1, 16384u, 32767u, ptr, sizeof(ptr)),
+                 TB710FU_HID_POINTER_BYTES);
+        CHECK_EQ(ptr[0], 1u);
+        CHECK_EQ(ptr[1], 0x00u);
+        CHECK_EQ(ptr[2], 0x40u);
+        CHECK_EQ(ptr[3], 0xFFu);
+        CHECK_EQ(ptr[4], 0x7Fu);
+        CHECK_EQ(tb710fu_hid_pointer_report(0, 0u, 0u, ptr, 4u), 0u);
+    }
 }
 
 /* ============================== boot arguments ============================= */
