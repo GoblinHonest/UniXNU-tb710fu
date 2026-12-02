@@ -45,7 +45,11 @@ IOMemoryMap *mapPhysical(uint64_t address, uint32_t bytes)
     if (!desc) {
         return nullptr;
     }
-    IOMemoryMap *map = desc->map(kIOMapAnywhere);
+    /* These are device registers, not memory. Without kIOMapInhibitCache the mapping can serve a
+     * cached read, so an LTSSM or GDSC poll observes a stale word instead of the hardware's current
+     * state and the link wait can never see L0. The Bluetooth transport maps its GCC window with the
+     * same flag; this file was the only MMIO mapping in the package that did not. */
+    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
     desc->release();
     return map;
 }
