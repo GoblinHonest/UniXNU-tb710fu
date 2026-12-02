@@ -184,6 +184,14 @@ def main():
     gen_src = out / 'ArmCpu.cpp'
     gen_src.write_text(transform_armcpu(src.read_text()))
 
+    # The generated ArmCpu.cpp is compiled from build/armcpu, so the overlay
+    # header it includes must sit next to it. Copying keeps the fetched
+    # .work/UniXNU tree untouched.
+    lpi_header = tree / 'package/ArmGicLpi.h'
+    if not lpi_header.is_file():
+        raise SystemExit(f'Missing LPI overlay header: {lpi_header}')
+    (out / 'ArmGicLpi.h').write_bytes(lpi_header.read_bytes())
+
     obj = out / 'ArmCpu.o'
     archive = out / 'libArmCpu.a'
     old_sha = sha(archive) if archive.is_file() else None
