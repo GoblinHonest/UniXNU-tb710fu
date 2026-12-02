@@ -155,12 +155,22 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
     padWrite(pci->tlmm, TB710FU_WIFI_GPIO_WLAN_EN, pins.wlan_cfg, 1);
     IOSleep(150);
 
-    /* pcie_0_gdsc / pcie_0_phy_gdsc (gcc-sm8650.c 0x6b004 / 0x6c000, POLL_CFG_GDSCR|RETAIN_FF|VOTABLE): drop the
-     * collapse bits, then wait for GDSC_POWER_UP_COMPLETE (bit16 of CFG_GDSCR at +4). */
+    /* pcie_0_gdsc / pcie_0_phy_gdsc (gcc-sm8650.c 0x6b004 / 0x6c000, POLL_CFG_GDSCR|RETAIN_FF|VOTABLE): follow
+     * gdsc_enable() in drivers/clk/qcom/gdsc.c exactly. gdsc_toggle_logic() drops the collapse bit, then
+     * gdsc_enable() sleeps 1 us and, because both GDSCs carry RETAIN_FF_ENABLE, calls gdsc_retain_ff_on(),
+     * which sets GDSC_RETAIN_FF_ENABLE (BIT(11)) in the GDSCR itself (not in CFG_GDSCR). Only then is
+     * GDSC_POWER_UP_COMPLETE (BIT(16) of CFG_GDSCR at +4) meaningful. Setting the retention bit is what
+     * the previous sequence skipped. */
     struct tb710fu_wifi_gcc_plan gcc;
     tb710fu_wifi_gcc_plan(&gcc);
     regWrite(pci->gcc, TB710FU_WIFI_GCC_COLLAPSE,
              regRead(pci->gcc, TB710FU_WIFI_GCC_COLLAPSE) & ~gcc.collapse_clear);
+    ioBarrier();
+    IODelay(1); /* gdsc_enable(): udelay(1) before the retention bits are set */
+    regWrite(pci->gcc, TB710FU_WIFI_GCC_PCIE0_GDSC,
+             regRead(pci->gcc, TB710FU_WIFI_GCC_PCIE0_GDSC) | TB710FU_WIFI_GCC_GDSC_RETAIN_FF_ENABLE);
+    regWrite(pci->gcc, TB710FU_WIFI_GCC_PCIE0_PHY_GDSC,
+             regRead(pci->gcc, TB710FU_WIFI_GCC_PCIE0_PHY_GDSC) | TB710FU_WIFI_GCC_GDSC_RETAIN_FF_ENABLE);
     ioBarrier();
     pci->gdsc_word = regRead(pci->gcc, TB710FU_WIFI_GCC_PCIE0_GDSC + TB710FU_WIFI_GCC_GDSC_CFG_DELTA);
     pci->gdsc_phy_word = regRead(pci->gcc, TB710FU_WIFI_GCC_PCIE0_PHY_GDSC + TB710FU_WIFI_GCC_GDSC_CFG_DELTA);

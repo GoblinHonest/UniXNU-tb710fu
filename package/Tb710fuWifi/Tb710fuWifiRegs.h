@@ -100,6 +100,10 @@
 #define TB710FU_WIFI_GCC_PCIE0_GDSC   0x6b004u
 #define TB710FU_WIFI_GCC_PCIE0_PHY_GDSC 0x6c000u
 #define TB710FU_WIFI_GCC_GDSC_CFG_DELTA 0x4u   /* CFG_GDSCR sits at gdscr + 4 */
+/* drivers/clk/qcom/gdsc.c: the GDSCR itself carries the retention bit; both pcie_0 GDSCs select
+ * RETAIN_FF_ENABLE, so gdsc_enable() sets it after the collapse bit drops and before the status poll. */
+#define TB710FU_WIFI_GCC_GDSC_RETAIN_FF_ENABLE (1u << 11) /* GDSC_RETAIN_FF_ENABLE */
+#define TB710FU_WIFI_GCC_GDSC_POWER_UP_COMPLETE (1u << 16) /* GDSC_POWER_UP_COMPLETE in CFG_GDSCR */
 
 /* Halt registers (read-only state) and the vote bit each branch needs. */
 #define TB710FU_WIFI_GCC_HALT_SLV      0x6b020u /* gcc_pcie_0_slv_axi_clk,      VOTE8 bit0 */
