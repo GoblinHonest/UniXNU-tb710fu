@@ -123,6 +123,7 @@ IOLock *gQupVoteLock = nullptr;
 bool gUseGpioSpi = false;
 
 struct tb710fu_geni_spi gGeni;
+struct tb710fu_nvt_bus gNvtBus;
 struct tb710fu_nvt_chip gChip;
 struct tb710fu_tracker gTracker;
 struct tb710fu_spmi gSpmi;
@@ -1061,12 +1062,10 @@ void touch_loop(void)
 
 void touch_start(void)
 {
-    struct tb710fu_nvt_bus bus;
-
-    bus.xfer = nvt_bus_xfer;
-    bus.delay_ms = [](void *, unsigned ms) { IOSleep(ms); };
-    bus.ctx = nullptr;
-    if (tb710fu_nvt_chip_init(&gChip, &bus, gBuf->scratch, sizeof(gBuf->scratch), gBuf->rx, sizeof(gBuf->rx)) !=
+    gNvtBus.xfer = nvt_bus_xfer;
+    gNvtBus.delay_ms = [](void *, unsigned ms) { IOSleep(ms); };
+    gNvtBus.ctx = nullptr;
+    if (tb710fu_nvt_chip_init(&gChip, &gNvtBus, gBuf->scratch, sizeof(gBuf->scratch), gBuf->rx, sizeof(gBuf->rx)) !=
         TB710FU_NVT_OK) {
         TB710FU_LOG("touch: chip context rejected\n");
         return;
@@ -1104,6 +1103,14 @@ void touch_start(void)
                 gUseGpioSpi ? "gpio" : "geni", activeMode ? 3u : 0u,
                 gChip.id[0], gChip.id[1], gChip.id[2], gChip.id[3],
                 gChip.id[4], gChip.id[5], gChip.event_buf);
+    {
+        uint8_t p1[8] = {}, p2[8] = {};
+        const int r1 = tb710fu_nvt_read(&gChip, TB710FU_NVT_EVENT_BUF_E, p1, sizeof(p1));
+        const int r2 = tb710fu_nvt_read(&gChip, TB710FU_NVT_EVENT_BUF, p2, sizeof(p2));
+        TB710FU_LOG("touch: peek 11c400(rc=%d)=%02x %02x %02x %02x %02x %02x 125800(rc=%d)=%02x %02x %02x %02x %02x %02x\n",
+                    r1, p1[0], p1[1], p1[2], p1[3], p1[4], p1[5],
+                    r2, p2[0], p2[1], p2[2], p2[3], p2[4], p2[5]);
+    }
 
     if (!ensure_hid_family()) return;
     gHidResource = wait_for_hid_resource(5000u);

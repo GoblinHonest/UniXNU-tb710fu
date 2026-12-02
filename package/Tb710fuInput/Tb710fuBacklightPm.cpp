@@ -528,36 +528,55 @@ int run_backlight_op(BlOp op, uint32_t reqLevel)
                         e.hasLedEnable = (ledEn != 0u);
                     }
                     uint32_t lvl = 0;
-                    if (read_sy7758_level(bus, e.is12Bit, lvl)) {
-                        e.curLevel = lvl;
-                        e.savedLevel = lvl ? lvl : (e.is12Bit ? 2048u : 128u);
-                        e.present = true;
-                        ++found;
+                    uint8_t b8 = 0, lo12 = 0, hi12 = 0;
+                    (void)bus_xfer(bus, TB710FU_SY7758_REG_BRT_8BIT, b8, false);
+                    (void)bus_xfer(bus, TB710FU_SY7758_REG_BRT_12BIT_L, lo12, false);
+                    (void)bus_xfer(bus, TB710FU_SY7758_REG_BRT_12BIT_H, hi12, false);
+                    const uint32_t lvl12 = tb710fu_backlight_join12(lo12, hi12);
+                    lvl = e.is12Bit ? lvl12 : (uint32_t)b8;
+                    if (lvl == 0u && lvl12 > 0u) {
+                        /* Some SY7758 revisions hold active 12-bit brightness in 0x10/0x11 even
+                         * when DEV_CTL=0x82. Preserve the real non-zero register value. */
+                        lvl = lvl12;
+                        e.is12Bit = true;
                     }
+                    e.curLevel = lvl;
+                    e.savedLevel = lvl; /* 0 means external PWM; LED_ENABLE 0x16 controls power */
+                    e.present = true;
+                    ++found;
+                    BL_LOG("se=%u regs brt8=0x%02x brt12=0x%03x (lo=%02x hi=%02x) led=0x%02x\n",
+                           e.seNum, (unsigned)b8, lvl12, (unsigned)lo12, (unsigned)hi12,
+                           (unsigned)e.savedLedEnable);
                 }
             } else if (op == kOpPowerOff) {
                 uint32_t cur = 0;
-                if (read_sy7758_level(bus, e.is12Bit, cur) && cur > 0u) {
+                if (e.savedLevel > 0u && read_sy7758_level(bus, e.is12Bit, cur) && cur > 0u) {
                     e.savedLevel = cur;
                 }
-                bool ok = write_sy7758_level(bus, e.is12Bit, 0u);
-                if (ok && e.hasLedEnable) {
+                bool ok = true;
+                if (e.savedLevel > 0u) {
+                    ok = write_sy7758_level(bus, e.is12Bit, 0u);
+                }
+                if (e.hasLedEnable) {
                     uint8_t zero = 0u;
-                    (void)bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, zero, true);
+                    ok = bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, zero, true) && ok;
                 }
                 if (ok) {
                     e.curLevel = 0u;
                     ++acted;
                 }
             } else if (op == kOpPowerOn) {
-                const uint32_t target = e.savedLevel ? e.savedLevel : (e.is12Bit ? 2048u : 128u);
+                bool ok = true;
                 if (e.hasLedEnable) {
                     uint8_t en = e.savedLedEnable;
-                    (void)bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, en, true);
-                    IODelay(5000);
+                    ok = bus_xfer(bus, TB710FU_SY7758_REG_LED_ENABLE, en, true);
+                    if (e.savedLevel > 0u) IODelay(5000);
                 }
-                if (write_sy7758_level(bus, e.is12Bit, target)) {
-                    e.curLevel = target;
+                if (e.savedLevel > 0u) {
+                    ok = write_sy7758_level(bus, e.is12Bit, e.savedLevel) && ok;
+                }
+                if (ok) {
+                    e.curLevel = e.savedLevel;
                     ++acted;
                 }
             } else if (op == kOpSetLevel) {
