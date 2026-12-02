@@ -72,6 +72,13 @@ extern void tb710fu_a750_report(void)
     __attribute__((weak_import));
 extern void tb710fu_backlight_report(void)
     __attribute__((weak_import));
+/* ShengUfs publishes the status of the display bank's SMMU mapping, which is what gates
+ * NativeLegacyDisplay's startDirect(): bit 31 set means the DPU tables were built and the
+ * display may scan the surface itself. Without that bit dpu-scanout stays inert and every
+ * frame goes through the CPU copy, so the value is worth one line of the boot log. It is
+ * weak_import because the USB archive must still link when that driver is not built in. */
+extern volatile uint32_t native_ufs_dpu_state
+    __attribute__((weak_import));
 extern bool tb710fu_backlight_power(bool on)
     __attribute__((weak_import));
 extern int tb710fu_backlight_set_level(uint32_t level)
@@ -1680,8 +1687,11 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
            "common0=%08x ctl2=%08x\n",
            gReport.phy[0], gReport.phy[1], gReport.phy[2], gReport.phy[3],
            gReport.phy[4], gReport.phy[5]);
-    cdc_log("TB710FU CDC: power rails=%02x repeater=%02x spmi-apid=%u\n",
-            gReport.power_flags, gReport.repeater_status, gReport.spmi_apid);
+    /* weak_import resolves to address 0 when the driver that defines the symbol is not linked
+     * in, so the address, not the value, says whether the datum exists. */
+    const uint32_t dpuState = (&native_ufs_dpu_state) ? (uint32_t)native_ufs_dpu_state : 0xffffffffu;
+    cdc_log("TB710FU CDC: power rails=%02x repeater=%02x spmi-apid=%u dpu-state=%08x\n",
+            gReport.power_flags, gReport.repeater_status, gReport.spmi_apid, dpuState);
     cdc_log("TB710FU CDC: bcm flags=%02x cn0=%08x sn2=%08x acv=%08x mc0=%08x\n",
             gReport.bcm_flags, gReport.bcm_values[0], gReport.bcm_values[1],
             gReport.bcm_values[2], gReport.bcm_values[3]);
