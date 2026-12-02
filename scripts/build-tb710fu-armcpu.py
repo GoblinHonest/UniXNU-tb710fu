@@ -81,6 +81,79 @@ def transform_armcpu(text):
             '  armcpu_ipi_sent = armcpu_ipi_sent + 1;\n',
             '  __atomic_fetch_add (&armcpu_ipi_sent, 1, __ATOMIC_RELAXED);\n',
         ),
+        # GICv3 LPI dispatch. Origin: fakerUZI/tb710fu-macos
+        # patches/armcpu/0001-dispatch-gicv3-lpis.patch (same board). A PCIe MSI
+        # on SM8650 arrives as an LPI (INTID >= 8192); the pinned handler treats
+        # every INTID >= 1020 as "special", so it completes the interrupt without
+        # ever calling a device handler and WCN7850 never sees a DMA completion.
+        (
+            '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+            '#include <IOKit/IOCPU.h>\n',
+            '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+            '#include "ArmGicLpi.h"\n'
+            '#include <IOKit/IOCPU.h>\n',
+        ),
+        (
+            'static bool spiDispatch (uint32_t intid)\n',
+            'static ArmGicLpiDomain gLpiDomain;\n'
+            'extern "C" bool armcpu_install_lpi_handler(ArmGicLpiHandler handler)\n'
+            '{\n'
+            '  return gLpiDomain.install(handler);\n'
+            '}\n\n'
+            'static bool spiDispatch (uint32_t intid)\n',
+        ),
+        (
+            '    armcpu_irq_id=static_cast<uint32_t>(id & 0xffffff);\n'
+            '    if ((id & 0xffffff) >= 1020) {\n',
+            '    const uint32_t intid = static_cast<uint32_t>(id & 0xffffff);\n'
+            '    const ArmGicIrqClass irqClass = armGicIrqClass(intid);\n'
+            '    armcpu_irq_id=intid;\n'
+            '    if (irqClass == ArmGicIrqClass::special) {\n',
+        ),
+        (
+            '    } else {\n'
+            '      const uint32_t intid = static_cast<uint32_t> (id & 0xffffff);\n'
+            '      core.deviceInterrupts = core.deviceInterrupts + 1;\n'
+            '      wokenBy (core, 2);\n'
+            '      armcpu_irq_phase = 7;\n'
+            '      if (spiDispatch (intid)) {\n'
+            '      } else if (intid >= 32 && gDist != 0) {\n'
+            '        armcpu_spi_unhandled = armcpu_spi_unhandled + 1;\n'
+            '        armcpu_spi_unhandled_id = intid;\n'
+            '        write32 (gDist, 0x180 + (intid / 32) * 4, 1U << (intid % 32));\n'
+            '      } else {\n'
+            '        panic ("ArmCpu: unexpected architectural IRQ %llu", id);\n'
+            '      }\n'
+            '    }\n'
+            '    armcpu_irq_phase=6;\n'
+            '    __asm__ volatile ("msr icc_eoir1_el1, %0; isb" :: "r" (id) : "memory");\n'
+            '  }\n',
+            '    } else {\n'
+            '      core.deviceInterrupts = core.deviceInterrupts + 1;\n'
+            '      wokenBy (core, 2);\n'
+            '      armcpu_irq_phase = 7;\n'
+            '      if (irqClass == ArmGicIrqClass::lpi) {\n'
+            '        gLpiDomain.dispatch(intid);\n'
+            '      } else if (irqClass == ArmGicIrqClass::legacy && !spiDispatch(intid)) {\n'
+            '        if (intid < 32 || !gDist) {\n'
+            '          panic ("ArmCpu: unexpected architectural IRQ %llu", id);\n'
+            '        }\n'
+            '        armcpu_spi_unhandled = armcpu_spi_unhandled + 1;\n'
+            '        armcpu_spi_unhandled_id = intid;\n'
+            '        write32 (gDist, 0x180 + (intid / 32) * 4, 1U << (intid % 32));\n'
+            '      }\n'
+            '    }\n'
+            '    armcpu_irq_phase=6;\n'
+            '    __asm__ volatile ("msr icc_eoir1_el1, %0; isb" :: "r" (id) : "memory");\n'
+            '    // This board does not configure extended peripheral IRQs. Complete the\n'
+            '    // acknowledge without touching legacy distributor registers or draining\n'
+            '    // an unowned level source forever.\n'
+            '    if (irqClass == ArmGicIrqClass::extendedOrReserved) {\n'
+            '      armcpu_irq_phase = 0;\n'
+            '      break;\n'
+            '    }\n'
+            '  }\n',
+        ),
     )
     for before, after in patches:
         if text.count(before) != 1:
