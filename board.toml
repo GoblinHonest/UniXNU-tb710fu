@@ -146,15 +146,20 @@ kernel_args = [
   "tb710fu-keys=1",
   "tb710fu-touch=0",
 ]
-# Force QuartzCore IOMFBDisplay::framebuffer_pixel_format on 26C5035r out of the vmm-present
-# half-float ('RGhA') branch into 8-bit BGRA so WindowServer presents 25.6 MB 8-bit surfaces.
-text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]
+# Do not inject text-fixup0 for dyld_shared_cache_arm64e.03+0x5de1134 on 4 KiB XNU:
+# patching 1 of 4 pages inside a 16 KiB APFS decmpfs block triggers EAUTH (error 94)
+# hash mismatch and WindowServer SIGBUS whenever a sibling 4 KiB page faults later.
+# With sRGB product gamut + IOMFBCompressionSupport=0, WindowServer already presents 8-bit BGRA.
 
 [adt.product.string]
 # Override inherited Mac17,11 PROLED XDR gamut (Rec2020 / P3A) so WindowServer does not select
 # 64-bit wide-gamut '&w4a' framebuffers rejected by the 8-bit GOP scanout path.
 artwork-display-gamut = "sRGB"
 ideal-screen-colorspace = "sRGB"
+
+[adt.product.u32]
+# TB710FU panel has no MacBook Pro camera notch; clear inherited Mac17,11 cutout flag.
+partially-occluded-display = 0
 
 [payload.adt]
 chip_id = "0x6050"
