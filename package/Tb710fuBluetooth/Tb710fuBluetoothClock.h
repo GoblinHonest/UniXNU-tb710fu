@@ -84,6 +84,14 @@ void tb_bt_clock_regs(const TbBtClockPlan *plan, uint32_t *m_reg, uint32_t *n_re
 #define TB_BT_BRANCH_S6_BIT 10u
 #define TB_BT_BRANCH_CORE_BIT 0u
 #define TB_BT_BRANCH_HALT_VOTED_BIT 31u
+/* The other three wrap2 branches that share 0x52010. See the long note in
+ * Tb710fuBluetoothBoard.h: voting only S6 + core leaves the wrapper's AHB and 2x domains halted. */
+#define TB_BT_BRANCH_S_AHB_BIT 1u
+#define TB_BT_BRANCH_M_AHB_BIT 2u
+#define TB_BT_BRANCH_CORE_2X_BIT 3u
+#define TB_BT_BRANCH_CORE_2X_HALT 0x232a4u
+#define TB_BT_BRANCH_M_AHB_HALT 0x2328cu
+#define TB_BT_BRANCH_S_AHB_HALT 0x23290u
 
 #ifdef __cplusplus
 }

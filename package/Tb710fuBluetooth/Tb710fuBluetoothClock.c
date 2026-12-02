@@ -70,7 +70,13 @@ void tb_bt_clock_regs(const TbBtClockPlan *plan, uint32_t *m_reg, uint32_t *n_re
 bool tb_bt_clock_vote(const TbBtClockIo *io, bool enable, TbBtClockEvidence *evidence)
 {
     if (!io || !io->read || !io->write) return false;
-    const uint32_t bits = (1u << TB_BT_BRANCH_S6_BIT) | (1u << TB_BT_BRANCH_CORE_BIT);
+    /* All five wrap2 branches share 0x52010. Voting only S6 + core leaves the wrapper's AHB
+     * and 2x domains halted, and the SE then transmits with its receive side never clocked -
+     * which is exactly the observed symptom. The comparable SM8550 port votes the same five. */
+    const uint32_t bits = (1u << TB_BT_BRANCH_S6_BIT) | (1u << TB_BT_BRANCH_CORE_BIT) |
+                          (1u << TB_BT_BRANCH_S_AHB_BIT) |
+                          (1u << TB_BT_BRANCH_M_AHB_BIT) |
+                          (1u << TB_BT_BRANCH_CORE_2X_BIT);
     uint32_t v = io->read(io->ctx, TB_BT_BRANCH_REG);
     if (evidence) evidence->branch_before = v;
     v = enable ? (v | bits) : (v & ~bits);
@@ -80,6 +86,9 @@ bool tb_bt_clock_vote(const TbBtClockIo *io, bool enable, TbBtClockEvidence *evi
 
     const uint32_t h_s6 = io->read(io->ctx, TB_BT_BRANCH_S6_HALT);
     const uint32_t h_core = io->read(io->ctx, TB_BT_BRANCH_CORE_HALT);
+    const uint32_t h_core2x = io->read(io->ctx, TB_BT_BRANCH_CORE_2X_HALT);
+    const uint32_t h_m_ahb = io->read(io->ctx, TB_BT_BRANCH_M_AHB_HALT);
+    const uint32_t h_s_ahb = io->read(io->ctx, TB_BT_BRANCH_S_AHB_HALT);
     if (evidence) {
         evidence->halt_s6 = h_s6;
         evidence->halt_core = h_core;
@@ -87,9 +96,13 @@ bool tb_bt_clock_vote(const TbBtClockIo *io, bool enable, TbBtClockEvidence *evi
     if (!enable) return true;
     /* BRANCH_HALT_VOTED: once the vote bit is visible the clock is considered running, and the halt
      * status bit is only valid for unvoted branches. */
-    const bool s6_ok = (h_s6 & (1u << TB_BT_BRANCH_HALT_VOTED_BIT)) || !(h_s6 & 1u);
-    const bool core_ok = (h_core & (1u << TB_BT_BRANCH_HALT_VOTED_BIT)) || !(h_core & 1u);
-    return s6_ok && core_ok;
+    const uint32_t voted = 1u << TB_BT_BRANCH_HALT_VOTED_BIT;
+    const bool s6_ok = (h_s6 & voted) || !(h_s6 & 1u);
+    const bool core_ok = (h_core & voted) || !(h_core & 1u);
+    const bool core2x_ok = (h_core2x & voted) || !(h_core2x & 1u);
+    const bool m_ahb_ok = (h_m_ahb & voted) || !(h_m_ahb & 1u);
+    const bool s_ahb_ok = (h_s_ahb & voted) || !(h_s_ahb & 1u);
+    return s6_ok && core_ok && core2x_ok && m_ahb_ok && s_ahb_ok;
 }
 
 int tb_bt_clock_program(const TbBtClockIo *io, const TbBtClockPlan *plan, TbBtClockEvidence *evidence)

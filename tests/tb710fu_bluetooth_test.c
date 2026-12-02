@@ -173,6 +173,9 @@ static void testClockProgram(void)
     CHECK(tb_bt_clock_vote(&kGccIo, true, &evidence));
     CHECK_EQ(evidence.branch_after & (1u << 10), 1u << 10);
     CHECK_EQ(evidence.branch_after & 1u, 1u);
+    /* All five wrap2 branches must be voted, not just S6 + core. Voting only those two leaves
+     * the wrapper's AHB and 2x domains halted; the mask is 0x40f (bits 0,1,2,3,10). */
+    CHECK_EQ(evidence.branch_after & 0x40fu, 0x40fu);
     CHECK_EQ((gGcc[TB_BT_BRANCH_REG / 4] & ((1u << 10) | 1u)), ((1u << 10) | 1u));
 
     TbBtClockPlan plan;

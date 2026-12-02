@@ -45,9 +45,24 @@
 #define TB_BT_GCC_PHYS 0x00100000u
 #define TB_BT_GCC_BYTES 0x1f4200u
 #define TB_BT_GCC_RCG_OFF 0x1e760u           /* gcc_qupv3_wrap2_s6_clk_src.cmd_rcgr */
-#define TB_BT_GCC_BRANCH_OFF 0x52010u        /* both wrap2 branch votes live in this register */
+#define TB_BT_GCC_BRANCH_OFF 0x52010u        /* every wrap2 branch vote lives in this register */
 #define TB_BT_GCC_S6_BRANCH_BIT 10u          /* gcc_qupv3_wrap2_s6_clk.enable_mask */
 #define TB_BT_GCC_CORE_BRANCH_BIT 0u         /* gcc_qupv3_wrap2_core_clk.enable_mask */
+/* Three more wrap2 branches share 0x52010 and were never voted. The comparable SM8550 port
+ * (UniXNU-caihong PadBluetooth.cpp) votes all five - 0x40f - and waits for five halt registers
+ * before touching the SE. Driving only S6 + core leaves the wrapper's AHB and 2x domains
+ * unclocked, which matches the observed failure: the controller transmits (M_TX_FIFO_WATERMARK
+ * set) while the receive side stays in S_GENI_CMD_ACTIVE and the module answers nothing.
+ *
+ * gcc-sm8650.c is authoritative; each is BRANCH_HALT_VOTED:
+ *   BIT(1) gcc_qupv3_wrap_2_s_ahb_clk    halt 0x23290
+ *   BIT(2) gcc_qupv3_wrap_2_m_ahb_clk    halt 0x2328c
+ *   BIT(3) gcc_qupv3_wrap2_core_2x_clk   halt 0x232a4
+ *   BIT(10) gcc_qupv3_wrap2_s6_clk       halt 0x1e754
+ *   BIT(0) gcc_qupv3_wrap2_core_clk      halt 0x23294
+ *
+ * The bit/halt definitions live in Tb710fuBluetoothClock.h (TB_BT_BRANCH_*); they are not
+ * duplicated here so the two cannot drift apart. */
 #define TB_BT_GCC_S6_HALT_OFF 0x1e754u       /* BRANCH_HALT_VOTED: bit 31 is the vote */
 #define TB_BT_GCC_CORE_HALT_OFF 0x23294u
 #define TB_BT_GCC_HALT_VOTED_BIT 31u
