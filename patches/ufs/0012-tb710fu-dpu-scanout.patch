@@ -142,6 +142,23 @@ index 44c9a0f..c1906a1 100644
      const uintptr_t s = gHost.smmu;
      const uint32_t idr0 = read32 (s, 0x20), idr1 = read32 (s, 0x24);
      const unsigned groups = (idr0 & 255) > 128 ? 128 : (idr0 & 255), banks = idr1 & 255;
+@@ -1156,8 +1160,14 @@ static bool hostBringUp (const char **why)
+     const uint32_t found = native_ufs_dpu_smmu[4], bank = found >> 16;
+-    if (scanout && found != 0xffffffffU && bank < banks && ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&
++    // tbScanout has to appear here too, not only in the survey gate above. With just
++    // tb710fu-dpu-scanout=1 the outer condition was satisfied, the survey ran, and this
++    // inner condition then compared scanout (still 0, because that word only reads
++    // sheng-dpu-scanout) against a real bank and took the else branch, so dpuEnable()
++    // was never called and native_ufs_dpu_state stayed 0. v30 measured exactly that:
++    // "direct refused ... armed=0 dpu_state=00000000".
++    if ((scanout || tbScanout) && found != 0xffffffffU && bank < banks && ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&
+         ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {
+       dpuEnable (s, s + (pages + bank) * 4096, bank, native_ufs_dpu_smmu[9]);
+-    } else if (scanout) {
++    } else if (scanout || tbScanout) {
+       native_ufs_dpu_state = 0xdead0001U;
+     }
+   }
 @@ -2259,6 +2317,13 @@ bool NativeUfs::start (IOService *provider)
        return false;
      }
