@@ -46,6 +46,14 @@ C_SOURCES = [
     # copy would define tb_wcn_resolve / tb_wcn_rail_writes / tb_wcn_finish_writes twice and fail
     # the link with duplicate symbols. The Bluetooth archive only needs the declarations, which
     # the include paths below provide.
+    #
+    # COUPLING: this archive therefore has an undefined reference to those three symbols and
+    # relies on libTb710fuWifi.a being linked into the same kernel. That holds for the kernel
+    # build (build-tb710fu-wifi.py runs earlier in [kernel] archives and the defconfig
+    # force-loads both), but it means libTb710fuBt.a on its own is NOT self-contained: a future
+    # recipe that links libTb710fuBt.a alone will fail with "undefined _tb_wcn_resolve". If that
+    # is ever needed, move Tb710fuWcnPmu.c into its own archive that both can link, rather than
+    # compiling it twice.
 ]
 CPP_SOURCES = [PACKAGE / 'Tb710fuBluetooth.cpp',
                PACKAGE / 'Tb710fuBluetoothWcnPmu.cpp']
