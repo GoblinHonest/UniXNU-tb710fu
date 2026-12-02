@@ -86,17 +86,32 @@ struct tb_wcn_rail {
  * (smpc1) bt-vdd-rfa1, 0x3a1 (smpc6) bt-vdd-rfa2/wlan-rfa1 - exactly the wcn7850-pmu supplies
  * vdd/vddaon/vdddig/vddrfa1p2/vddrfa1p8 in the board DTS.
  *
- * Voltages stay the values the board DTS declares (mV; the USB path shows RPMH takes mV here -
- * ldob5 is written as 3104 for a 3104000 uV rail). They are deliberately NOT taken from the
- * ADT's current qcom,init-voltage, which for several of these rails floats higher than the
- * board's declared operating point; this table sets the board's documented level. */
+ * Voltages: the two RF rails follow the board's own Android BT node, not the Linux DTS.
+ * The Linux vreg_* nodes declare conservative whole-board minimums (s1c 1224000, s3c 904000 uV),
+ * but the device firmware configures Bluetooth from a different node - /soc/bt_kiwi,
+ * compatible "qcom,kiwi" - which states the operating point directly:
+ *
+ *   qcom,bt-vdd-rfa1-config   = <0x1414a0 ...>   1316 mV   (-> smpc1)
+ *   qcom,bt-vdd-dig/aon/rfaOp8 = <0xdfa20 ...>    916 mV   (-> smpc3)
+ *   qcom,bt-vdd-rfa2-config   = <0x1c5200 ...>   1856 mV   (-> smpc6, already matched)
+ *   qcom,bt-vdd12-io-config   = <0x124f80 ...>   1200 mV   (-> ldoc3, already matched)
+ *   qcom,bt-vdd18-aon-config  = <0x1b7740 ...>   1800 mV   (-> ldob15, already matched)
+ *
+ * and qcom,pdc_init_table confirms those are the values actually sent at runtime
+ * ("s1c.v, upval: 1316", "s3c.v, upval: 916", "s6c.v, upval: 1864"). Writing the Linux minimums
+ * instead left smpc1 92 mV low and smpc3 12 mV low, which is enough for the RF blocks not to come
+ * up: with all seven rails resolving 7/7 and the UART fully configured, the ROM still never
+ * answered HCI Reset. Both values stay inside the Linux nodes' own min/max
+ * (s1c 1224000..1348000), so this is a legal operating point, not an overvolt.
+ *
+ * mV, not uV: the USB path writes ldob5 as 3104 for a 3104000 uV rail. */
 static const struct tb_wcn_rail tb_wcn_rails[] = {
     {"smpi4",  "vreg_s4i_0p3",   300},
     {"ldob15", "vreg_l15b_1p8", 1800},
     {"ldoc3",  "vreg_l3c_1p2",  1200},
     {"smpc2",  "vreg_s2c_0p5",   500},
-    {"smpc3",  "vreg_s3c_0p9",   904},
-    {"smpc1",  "vreg_s1c_1p2",  1224},
+    {"smpc3",  "vreg_s3c_0p9",   916},
+    {"smpc1",  "vreg_s1c_1p2",  1316},
     {"smpc6",  "vreg_s6c_1p8",  1856},
 };
 

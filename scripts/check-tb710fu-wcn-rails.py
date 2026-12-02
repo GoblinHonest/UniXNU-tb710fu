@@ -49,14 +49,37 @@ def find_adt(explicit: Path | None) -> Path | None:
     return None
 
 
-def table_names(header: Path) -> list[str]:
-    """The resource field of each entry in tb_wcn_rails[], in order."""
+ENTRY_RE = re.compile(r'\{"(\w+)",\s*"([\w.]+)",\s*(\d+)\}')
+
+# The device's Android BT node (/soc/bt_kiwi, compatible "qcom,kiwi") states the operating point
+# for each rail as qcom,bt-vdd-*-config = <min max step mode>. The Linux vreg_* nodes only carry
+# conservative whole-board minimums, and for two rails those sit below what Bluetooth asks for.
+BT_CONFIG_RE = re.compile(r'qcom,(bt-vdd[\w-]*)-config\s*=\s*<\s*(0x[0-9a-fA-F]+|\d+)')
+
+
+def table_entries(header: Path) -> list[tuple[str, str, int]]:
+    """(resource, dts label, millivolts) for each entry, in order."""
     text = header.read_text()
     parts = text.split('tb_wcn_rails[] = {', 1)
     if len(parts) != 2:
         raise SystemExit(f'{header}: could not locate tb_wcn_rails[]')
     body = parts[1].split('};', 1)[0]
-    return [m.group(1) for m in re.finditer(r'\{"(\w+)",\s*"[\w.]+",\s*\d+\}', body)]
+    return [(m.group(1), m.group(2), int(m.group(3))) for m in ENTRY_RE.finditer(body)]
+
+
+def table_names(header: Path) -> list[str]:
+    """The resource field of each entry in tb_wcn_rails[], in order."""
+    return [entry[0] for entry in table_entries(header)]
+
+
+def bt_node_voltages(adt_text: str) -> dict[str, int]:
+    """The qcom,kiwi node's per-rail voltage requirement, in whole millivolts."""
+    voltages = {}
+    for name, value in BT_CONFIG_RE.findall(adt_text):
+        microvolts = int(value, 0)
+        if microvolts:
+            voltages[name] = microvolts // 1000
+    return voltages
 
 
 def main() -> int:
@@ -115,9 +138,44 @@ def main() -> int:
         return 1
 
     print(f'PASS: all {len(names)} rail resource names exist in the device DT.')
+
+    # Voltage check, against the Android BT node only. The Linux vreg_* nodes carry whole-board
+    # minimums; /soc/bt_kiwi states what Bluetooth actually asks for, and on two rails that is
+    # higher. A table that uses the Linux minimum leaves the RF blocks under-driven, which looks
+    # exactly like a dead module: every rail resolves and the UART is fine, yet the ROM never
+    # answers. Report it as a warning rather than a failure, because the board may legitimately
+    # run a rail lower when a different node owns it - but never silently.
+    wanted = bt_node_voltages(adt.read_text(errors='replace'))
+    # Map each rail's DTS label to the bt_kiwi config that governs it.
+    governed = {
+        'vreg_s1c_1p2': 'bt-vdd-rfa1',
+        'vreg_s3c_0p9': 'bt-vdd-dig',
+        'vreg_s6c_1p8': 'bt-vdd-rfa2',
+        'vreg_l3c_1p2': 'bt-vdd12-io',
+        'vreg_l15b_1p8': 'bt-vdd18-aon',
+    }
+    low = 0
+    for resource, label, millivolts in table_entries(args.header):
+        key = governed.get(label)
+        if not key or key not in wanted:
+            continue
+        required = wanted[key]
+        if millivolts < required:
+            low += 1
+            print(f'  LOW     {resource} ({label}) {millivolts} mV, '
+                  f'bt_kiwi {key} asks {required} mV')
+    if low:
+        print(f'WARN: {low} rail(s) below the voltage the board BT node asks for.')
+        if args.verbose:
+            print('      bt_kiwi states:', ', '.join(f'{k}={v}mV' for k, v in sorted(wanted.items())))
+    else:
+        print('PASS: every mapped rail meets the board BT node voltage.')
+
     if args.verbose:
         extra = sorted(k for k in known if k.startswith(('smp', 'ldo', 'bob')))
         print(f'      (the DT declares {len(extra)} regulator resources in total)')
+        if wanted:
+            print('      bt_kiwi voltages:', ', '.join(f'{k}={v}mV' for k, v in sorted(wanted.items())))
     return 0
 
 
