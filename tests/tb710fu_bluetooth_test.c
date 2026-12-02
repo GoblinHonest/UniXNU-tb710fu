@@ -963,12 +963,17 @@ static void testPowerSequence(void)
     TbBtPowerState state;
     memset(&state, 0, sizeof state);
     CHECK_EQ(tb_bt_power_on(&kPowerIo, NULL, &state), 0);
-    /* Electrical order: IO low, CTL (output enable) for BT_EN, SW_CTRL input, four UART pins, then
-     * IO low again, 50 ms, IO high, 50 ms. */
-    CHECK_EQ(fake->order_len, 9u);
-    CHECK_EQ(fake->order[0], TB_BT_TLMM_IO(TB_BT_BT_EN_GPIO));
-    CHECK_EQ(fake->order[1], TB_BT_TLMM_CTL(TB_BT_BT_EN_GPIO));
-    CHECK_EQ(fake->order[2], TB_BT_TLMM_CTL(TB_BT_SW_CTRL_GPIO));
+    /* Electrical order: WLAN_EN IO low + CTL (output enable), BT_EN IO low, CTL (output enable)
+     * for BT_EN, SW_CTRL input, four UART pins, then WLAN_EN IO high, BT_EN IO low again,
+     * 50 ms, IO high, 50 ms. */
+    CHECK_EQ(fake->order_len, 12u);
+    CHECK_EQ(fake->order[0], TB_BT_TLMM_IO(TB_BT_WLAN_EN_GPIO));
+    CHECK_EQ(fake->order[1], TB_BT_TLMM_CTL(TB_BT_WLAN_EN_GPIO));
+    CHECK_EQ(fake->order[2], TB_BT_TLMM_IO(TB_BT_BT_EN_GPIO));
+    CHECK_EQ(fake->order[3], TB_BT_TLMM_CTL(TB_BT_BT_EN_GPIO));
+    CHECK_EQ(fake->order[4], TB_BT_TLMM_CTL(TB_BT_SW_CTRL_GPIO));
+    /* WLAN_EN is an active-high enable, drive 16 mA, pull-up - cnss_wlan_en_active in the ADT. */
+    CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_WLAN_EN_GPIO) / 4u], (7u << 6) | (1u << 9) | 3u);
     CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_BT_EN_GPIO) / 4u], (7u << 6) | (1u << 9));
     CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_SW_CTRL_GPIO) / 4u], 1u);
     CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_PIN_TX) / 4u], (1u << 2) | 3u);
@@ -976,14 +981,20 @@ static void testPowerSequence(void)
     CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_PIN_CTS) / 4u], (1u << 2) | 1u);
     CHECK_EQ(fake->words[TB_BT_TLMM_CTL(TB_BT_PIN_RTS) / 4u], (1u << 2) | 1u);
     CHECK_EQ(fake->words[TB_BT_TLMM_IO(TB_BT_BT_EN_GPIO) / 4u], 1u << TB_BT_TLMM_IO_OUT_BIT);
-    /* The pulse itself: the enable is taken low again (write 7) and raised after the first 50 ms (write 8). */
+    /* WLAN_EN is raised once and left high: values[9]. The BT_EN pulse itself is values[10] (low)
+     * and values[11] (high) - the last two writes. */
+    CHECK_EQ(fake->values[9], 1u << TB_BT_TLMM_IO_OUT_BIT);
     CHECK_EQ(fake->values[0], 0u);
-    CHECK_EQ(fake->values[7], 0u);
-    CHECK_EQ(fake->values[8], 1u << TB_BT_TLMM_IO_OUT_BIT);
+    CHECK_EQ(fake->values[10], 0u);
+    CHECK_EQ(fake->values[11], 1u << TB_BT_TLMM_IO_OUT_BIT);
     CHECK_EQ(fake->delay_len, 2u);
     CHECK_EQ(fake->delays[0], 50u);
     CHECK_EQ(fake->delays[1], 50u);
     CHECK_EQ(state.bt_en_high, true);
+    CHECK_EQ(state.wlan_en_high, true);
+    /* WLAN_EN must still be high at the end of power-on. */
+    CHECK_EQ(fake->words[TB_BT_TLMM_IO(TB_BT_WLAN_EN_GPIO) / 4u] & (1u << TB_BT_TLMM_IO_OUT_BIT),
+             1u << TB_BT_TLMM_IO_OUT_BIT);
 
     fake->sw_ctrl_level = 1u << TB_BT_TLMM_IO_IN_BIT;
     CHECK_EQ(tb_bt_power_on(&kPowerIo, NULL, &state), 0);

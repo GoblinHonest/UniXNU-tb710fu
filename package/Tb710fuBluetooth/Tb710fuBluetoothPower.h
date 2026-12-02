@@ -57,6 +57,7 @@ typedef struct {
 
 typedef struct {
     bool bt_en_high;
+    bool wlan_en_high;
     bool sw_ctrl_high;
     uint32_t sw_ctrl_samples;
     bool rail_provider;

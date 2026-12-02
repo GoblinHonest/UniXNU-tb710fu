@@ -471,6 +471,18 @@ bool stageResetAndVersion()
     Tap reset = {};
     const int resetRc = hciTransact(TB_BT_OP_RESET, nullptr, 0u, 1000u, &reset);
     btprintf("hci reset (rom) rc=%d status=%02x\n", resetRc, reset.got ? (unsigned)reset.status : 0xffu);
+    if (!reset.got) {
+        /* status=ff alone cannot tell "the module never drove RX" from "it answered and we missed
+         * it". These are reads only: the RX FIFO word count and the two status registers say
+         * whether any byte ever arrived. A word count of 0 with S_IRQ clean means the line is
+         * idle/floating - the module is not powered up far enough to talk - whereas a non-zero
+         * count with rx_irq errors means it is talking but the framing or the read path is wrong. */
+        btprintf("hci reset diag: rxfifo=%u s_irq=%08x m_irq=%08x geni_status=%08x\n",
+                 (unsigned)(geniRead(nullptr, TB_GENI_RX_FIFO_STATUS) & TB_RX_FIFO_WC_MASK),
+                 (unsigned)geniRead(nullptr, TB_GENI_S_IRQ_STATUS),
+                 (unsigned)geniRead(nullptr, TB_GENI_M_IRQ_STATUS),
+                 (unsigned)geniRead(nullptr, TB_GENI_STATUS));
+    }
 
     TbBtQcaVersion version = {};
     if (tb_bt_qca_read_version(&kQcaIo, &version)) return failStage(2, -EIO);

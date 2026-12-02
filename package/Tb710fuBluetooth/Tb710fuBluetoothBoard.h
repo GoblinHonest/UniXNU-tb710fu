@@ -67,6 +67,19 @@
  *   dts:1028-1032 sw-ctrl-pins: pins "gpio18", function "gpio", bias-pull-down (no drive-strength) */
 #define TB_BT_BT_EN_GPIO 17u
 #define TB_BT_SW_CTRL_GPIO 18u
+/* WLAN_EN, the PMU's other enable line - the one this driver never drove.
+ *   dts:259       wlan-enable-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;   (inside wcn7850-pmu)
+ *   ADT bt_kiwi   qcom,wl-reset-gpio = <0xc4 0x10 0x00>;            (0x10 = GPIO 16)
+ *
+ * The active-state pad configuration is not wlan_en (dts:1116, which is the idle state: 8 mA,
+ * pull-down). The correct active state is cnss_wlan_en_active:
+ *
+ *   cnss_wlan_en_active: mux gpio16 "gpio"; config bias-pull-UP, output-high, drive-strength 16
+ *
+ * so drive 7 (16 mA) with pull-up, not drive 3 with pull-down. */
+#define TB_BT_WLAN_EN_GPIO 16u
+#define TB_BT_WLAN_EN_DRIVE 7u               /* 16 mA: (7 + 1) * 2, cnss_wlan_en_active */
+#define TB_BT_WLAN_EN_BIAS 3u                /* bias-pull-up */
 #define TB_BT_BT_EN_DRIVE 7u                 /* 16 mA: (7 + 1) * 2 */
 #define TB_BT_BT_EN_BIAS 0u                   /* bias-disable */
 #define TB_BT_SW_CTRL_DRIVE 0u               /* Linux default, 2 mA */
