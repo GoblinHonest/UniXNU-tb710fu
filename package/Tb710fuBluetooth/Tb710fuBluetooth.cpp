@@ -420,8 +420,9 @@ bool stagePower()
 
     const TbBtRailOps *rails = tb710fu_bluetooth_rail_provider();
     if (tb_bt_power_on(&kPowerIo, rails, &gPower)) return failStage(1, -EIO);
-    btprintf("power bt_en=%u sw_ctrl=%u rails=%u\n", (unsigned)gPower.bt_en_high,
-             (unsigned)gPower.sw_ctrl_high, (unsigned)gPower.rail_provider);
+    btprintf("power bt_en=%u wlan_en=%u sw_ctrl=%u rails=%u\n", (unsigned)gPower.bt_en_high,
+             (unsigned)gPower.wlan_en_high, (unsigned)gPower.sw_ctrl_high,
+             (unsigned)gPower.rail_provider);
 
     if (tb_bt_geni_probe(&gGeni, &kGeniOps)) return failStage(1, -EINVAL);
     native_tb710fu_bt_stats[3] = (int32_t)gGeni.proto;
