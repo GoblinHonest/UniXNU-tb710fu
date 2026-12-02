@@ -744,6 +744,37 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
             raise SystemExit('NativeLegacyDisplay.cpp color patch anchor changed: ' + before.split('\n')[0])
         text = text.replace(before, after, 1)
 
+    # startDirect() returns silently when any of its five preconditions fails, and every DPU
+    # counter stays at zero in that case, so a boot log cannot tell "the DPU never armed"
+    # apart from "the DPU armed and then stalled". Report which condition refused: this is
+    # diagnosis only, the gates themselves are unchanged. v29 showed direct=0 flips=0
+    # mapped=0 mapfail=0 with the fence fix pending, so the arm path had to be observable.
+    direct_patches = (
+        ('        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n',
+         '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary) {\n'
+         '            printf("TB710FU GopDisplay: direct refused mode=%u map=%d state=%d armed=%d primary=%d dpu_state=%08x\\n",\n'
+         '                   mode,(&native_ufs_dpu_map)?1:0,(&native_ufs_dpu_state)?1:0,\n'
+         '                   (&native_ufs_dpu_state)?((native_ufs_dpu_state>>31)?1:0):0,primary?1:0,\n'
+         '                   (&native_ufs_dpu_state)?(unsigned)native_ufs_dpu_state:0U);\n'
+         '            return;\n'
+         '        }\n'
+         '        printf("TB710FU GopDisplay: direct armed mode=%u dpu_state=%08x primary=%d\\n",\n'
+         '               mode,(&native_ufs_dpu_state)?(unsigned)native_ufs_dpu_state:0U,primary?1:0);\n'),
+        ('        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
+         '        directOn=true;gDirectDisplay=this;\n',
+         '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
+         '        directOn=true;gDirectDisplay=this;\n'
+         '        printf("TB710FU GopDisplay: direct live mdp=%p pages=%p\\n",(void *)mdp,(void *)directPages);\n'),
+        ('        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n',
+         '        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
+         '            printf("TB710FU GopDisplay: direct setup failed mdp=%d pages=%d latch=%d fence=%d\\n",\n'
+         '                   mdpMap?1:0,directPages?1:0,latchTimer?1:0,fenceTimer?1:0);\n'),
+    )
+    for before, after in direct_patches:
+        if text.count(before) != 1:
+            raise SystemExit('NativeLegacyDisplay.cpp direct patch anchor changed: ' + before.split('\n')[0])
+        text = text.replace(before, after, 1)
+
     # Fix two CPU-scanout defects observed on TB710FU Stage 4B v4:
     # 1. WindowServer submits swaps as soon as its Metal command buffer is scheduled,
     #    before Adreno 750 finishes rendering. Upstream only called gpuWrote() on the
