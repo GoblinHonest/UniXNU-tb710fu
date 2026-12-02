@@ -1345,10 +1345,14 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t de
 // XNU_TB710FU_A750 switch the A750 build defines instead of on a build that
 // never defined it.
 //
-// The trace hooks stay unconditional: NativeAdrenoPublish.cpp calls
-// native_gpu_trace_record() but nothing in libTb710fuA750.a defines either
-// hook, and drivers/Adreno740/HostKernelHooks.cpp (which carries the weak
-// empty bodies) is not part of that archive.
+// The trace hooks belong inside the same guard.  NativeGpuTrace.inc, which
+// NativeAdrenoPublish.cpp includes, defines native_gpu_trace_enabled() and
+// native_gpu_trace_record() as strong extern "C" symbols, so they end up in
+// NativeAdrenoPublish.o.  Keeping the stubs outside the guard made the link
+// fail outright with "2 duplicate symbols" once the fences stubs were
+// switched off (run 46953618557), which is exactly the collision the guard
+// exists to prevent.  All four symbols now have one owner: the A750 archive
+// when XNU_TB710FU_A750 is set, this archive otherwise.
 #if !defined(XNU_TB710FU_A750) || !XNU_TB710FU_A750
 extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)
 {
@@ -1364,7 +1368,6 @@ extern "C" bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *
     (void)c;
     return false;
 }
-#endif /* !XNU_TB710FU_A750 */
 
 extern "C" int native_gpu_trace_enabled(void)
 {
@@ -1378,3 +1381,4 @@ extern "C" void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint
     (void)values;
     (void)count;
 }
+#endif /* !XNU_TB710FU_A750 */
