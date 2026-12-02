@@ -75,6 +75,8 @@ to sign, flash, switch slots or modify storage in this task.
 
 ## Hardware inventory
 
+For later measurements on the same board, see [progt peripheral evidence](PROGT_PERIPHERALS.md). The comparison identifies the operating system and test conditions for each result. Current native port milestones are in [STATUS.md](../STATUS.md).
+
 | Area | Same-device source facts or prior observations | Clean-project limit |
 | --- | --- | --- |
 | CPU | The pinned DTSI disables physical CPU affinities `0x100` and `0x200`; enabled references are `0x000,0x300,0x400,0x500,0x600,0x700` | Confirm from the selected stock DT; Linux logical CPU indices are not MPIDRs |

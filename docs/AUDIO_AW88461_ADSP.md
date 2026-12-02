@@ -10,7 +10,7 @@ domain numbers) are below.
 | SM8650 GENI I2C master on `i2c_hub_4` | implemented (polled, aligned 32-bit MMIO), host framing tests pass |
 | Awinic AW88461 control: probe, ACF replay, mute/volume | implemented, host tests replay the real 3,504-byte ACF |
 | GPR codec over the existing `adsp_apps` GLINK client | implemented, host tests cover header, routing, refusals |
-| AudioReach APM graph (speaker TDM playback + DMIC capture) | implemented, host tests cover every builder and the 19-step sequence |
+| AudioReach APM graph (speaker TDM playback + codec-DMA capture) | implemented, host tests cover every builder and the 19-step sequence |
 | macOS service (`IOService` + `IOUserClient`) | implemented, **no IOAudioFamily link symbol** (static audit + link assertion) |
 | CoreAudio HAL plugin | **not in this repository**; the ABI it would speak is `Tb710fuAudioAbi.h` |
 | Sound on the device | stage `audio=4` on hardware, after the ADSP and the ACF file are in place |
@@ -32,17 +32,16 @@ SM8550/sheng address is carried over.
 | Sound card | `sound`, `compatible = "lenovo,tb710fu-sndcard", "qcom,sm8650-sndcard", "qcom,sm8450-sndcard"`, `model = "Lenovo-TB710FU"`, `pinctrl-0 = <&tdm1_default>` | the board DTS `sound` |
 | Playback link | `link-name = "Secondary TDM0 Playback"`, cpu `sound-dai = <&q6apmbedai SECONDARY_TDM_RX_0>`, `dai-tdm-slot-num = <4>`, `dai-tdm-slot-width = <32>`; codec `<&awinic_1 &awinic_2 &awinic_3 &awinic_4>` with `dai-tdm-slot-rx-mask = <1 1 1 1>`; platform `<&q6apm>` | `sound/secondary-tdm-dai-link` |
 | Capture link | `link-name = "WCD Capture"`, cpu `sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>`, codec `<&wcd939x 1>, <&swr2 0>, <&lpass_txmacro 0>` | `sound/wcd-capture-dai-link` |
-| Microphone routing | `wcd_tx: codec@0,3` on `&swr2`: `qcom,tx-port-mapping = <2 2 3 4>`, with the DT comment "WCD9395 TX Port 3 (DMIC0,1,2,3 & MBHC) <=> SWR2 Port 3 (TX SWR_INPUT 4,5,6,7)" | the board DTS `&swr2` |
+| Codec port map | `wcd_tx: codec@0,3` on `&swr2`: `qcom,tx-port-mapping = <2 2 3 4>`. A DT comment describes the DMIC0..3/MBHC functions of WCD TX port 3. See the measured analog routes below. | the board DTS `&swr2` |
 | Codec | `wcd939x: audio-codec`, `compatible = "qcom,wcd9395-codec", "qcom,wcd9390-codec"`, `reset-gpios = <&tlmm 107 GPIO_ACTIVE_LOW>`, supplies `vreg_l15b_1p8` / `vreg_bob1` | the board DTS `wcd939x` |
 | Audio pin muxing for the TDM bus | `pinctrl-0 = <&tdm1_default>` on `sound` (the pins themselves are muxed by the boot chain, not by this driver) | `sound` |
 
 Two consequences worth stating plainly:
 
 - The board DTS has **no WSA (smart-amp speaker) node and no LPASS VA-macro node**. Speaker audio leaves the SoC
-  on the LPASS I2S/TDM bus to the four AW88461s; microphone audio enters through the **WCD9395 codec's DMIC
-  inputs**, comes out on SWR2 port 3, and reaches the DSP as `TX_CODEC_DMA_TX_3`. This driver therefore does not
-  program a VA macro, and it does not program the codec: the WCD9395's own driver (reset line 107, supplies
-  `vreg_l15b_1p8`/`vreg_bob1`) is a separate subsystem.
+  on the LPASS I2S/TDM bus to the four AW88461s. The capture graph opens the DSP endpoint `TX_CODEC_DMA_TX_3`.
+  The WCD9395 codec driver owns the analog inputs, bias and codec routing (reset line 107, supplies
+  `vreg_l15b_1p8`/`vreg_bob1`).
 - `GPR_DOMAIN_ID_ADSP` is a macro from `dt-bindings/soc/qcom,gpr.h`, and that header is not in this input snapshot
   (the snapshot is the four DTS files plus firmware). The domain numbers therefore default to the values the
   hardware-verified sheng stack uses (`APPS=3`, `ADSP=2`) and can be corrected without a rebuild with
@@ -69,16 +68,22 @@ q6apm (APM) ── SECONDARY_TDM_RX_0 ── I2S/TDM, 4 slots × 32 bit ──�
 
 ## Capture topology
 
-```
-DMIC0..3 ── wcd939x (WCD9395 TX port 3) ── SWR2 port 3 (TX SWR_INPUT 4..7) ── lpass_txmacro ── TX_CODEC_DMA_TX_3 ── q6apm
-```
+The DSP-side default is codec-DMA index **4** (`TX_CODEC_DMA_TX_3`), with two channels and mask `0x3`.
+The mask selects DSP channels. Identifying the physical inputs requires a codec route and an acoustic test.
 
-- The capture endpoint is the codec-DMA transmitter `TX_CODEC_DMA_TX_3`; in the q6 numbering the sheng stack uses
-  that is codec-DMA index **4**, which is this driver's default (`audio-capture-channels=2`, `channel_mask 0x3`
-  covering DMIC0/1; raise `audio-capture-channels` for more).
-- Which DMIC pair is live, and whether the codec needs its own clock/mic-bias enable, is the codec driver's
-  business. Our graph opens the DSP side of the path; if capture is silent while playback works, the next thing to
-  check is the WCD9395 driver, not this package.
+On TB710FU running Ubuntu kernel `7.2.6-tb710fu-snap1`, the WCD slave enabled a channel while the SoundWire
+host capture port remained unconfigured. Capture opened and produced a startup transient followed by silence.
+That kernel exposes one playback DAI before its capture DAIs. Changing the SoundWire argument from
+`<&swr2 0>` to `<&swr2 1>` selected the first capture DAI. The host capture port became active.
+An 880 Hz reference tone appeared independently on **AMIC1 → ADC1 → DEC0** and **AMIC3 → ADC2 → DEC1**.
+Both channels again delivered changing samples after reboot. The Pin1 index belongs to that Linux driver.
+For native bring-up, check the host port while recording, then check each channel against a known tone.
+[Ubuntu capture experiment](https://github.com/fakerUZI/tb710fu-repair-catalog/blob/c47124a494a0fcc070bcfde73faa20b18945d3e4/contributions/microphone-snap1/attachments/README.md)
+
+Playback has an independent physical check on Ubuntu. The tester enabled one amplifier at a time and heard all
+four speakers individually. Native macOS playback and
+capture still need an audible output and a recording from a named build.
+[Per-amplifier listening test](https://github.com/fakerUZI/tb710fu-repair-catalog/pull/15)
 
 ## The ACF profile file
 
@@ -227,7 +232,7 @@ Default `audio=0`: nothing is mapped, nothing is written, no GLINK client is tak
 | `audio-speaker-bits` | `32` | TDM slot width (16 or 32) |
 | `audio-speaker-channels` | `4` | slots used = amplifiers driven |
 | `audio-capture-bits` | `16` | capture sample width |
-| `audio-capture-channels` | `2` | DMIC channels requested (`channel_mask` 0x3 for 2) |
+| `audio-capture-channels` | `2` | DSP capture channels requested (`channel_mask` 0x3 for 2) |
 | `audio-amp-mute` | `0` | 1 = also use the amplifier's own `0x0003` mute word (unverified) |
 | `audio-amp-volume` | `0` | 1 = also use the amplifier's own `0x0004` attenuation field (unverified) |
 | `audio-tdm-intf` / `-sd` / `-ws` | `1` / `0` / `1` | I2S interface selectors: secondary / SD0 / internal WS |
@@ -254,12 +259,11 @@ exists.
 
 `audio=3` — acquires the `adsp_apps` GLINK client and runs the 19-step sequence. **Proves**: the ADSP's APM accepts
 this board's graph description and starts both endpoints. **Does not prove**: that the DSP's TDM frame matches the
-four amplifiers' expectations, or that the codec's DMIC path is clocked.
+four amplifiers' expectations, or that the codec and SoundWire host carry microphone samples.
 
 `audio=4` — maps the contiguous region, sends it to the DSP, and accepts chunks from the user client. **Proves**:
-the whole path from a HAL-style client to the DSP buffer. Sound at the speakers additionally needs the WCD9395
-codec (for capture) and the amplifiers' own unmute (`audio-amp-mute=1`) — or the fader path with a graph that is
-already running.
+the path from a HAL-style client to the DSP buffer. Audible playback also needs the TDM output and unmuted
+AW88461 amplifiers. Acoustic capture needs the WCD9395 input route and a SoundWire host port carrying samples.
 
 ## What is not verified, and how to settle it
 
@@ -271,7 +275,7 @@ already running.
 | GPR domains 3→2 | `audio=3`: a wrong domain shows up as `gpr_answers == 0` and every step timing out; override with `audio-gpr-src`/`-dst` |
 | TDM selectors (interface 1, SD 0, WS internal) | `audio=3` answers, but silence means the DSP's I2S module wants different selectors; override with `audio-tdm-intf/-sd/-ws` |
 | The TDM parameter `0x0800101A` | off by default; `audio-tdm-param=1` only after the selectors are confirmed |
-| Capture channel count / which DMIC pair | `audio-capture-channels=2` default; raise it and fix the codec side separately |
+| Native microphone routing | With the default two DSP channels, check the codec and SoundWire host port, then record a reference tone on each channel |
 
 `native_tb710fu_audio_stats[]` is the bisect surface: `[0]` stage, `[1]` requested stage, `[2]` amps present,
 `[3]` amps loaded, `[4]` amp writes, `[5]` write errors | read-back failures << 16, `[6]` GPR packets sent,
