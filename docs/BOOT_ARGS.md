@@ -37,6 +37,15 @@ tb710fu-touch=3 tb710fu-keys=1
 | `tb710fu-cdc=1` | `1` | Enables the DWC3 USB CDC ACM serial console (`COM5`). Interactive commands: `disp`, `reboot`, `edl`. Always open `COM5` with `DtrEnable=true` and `RtsEnable=true`. |
 | `native-source-storage=1 native-ufs-root=1` | `1` | Enables native Qcom UFS storage and mounts the APFS root container from `tb710fu-root-partition=unixnu`. |
 | `sheng-data-persist=2 data-persist=2` | `2` | Mounts the persistent APFS Data volume on UFS without wiping it. Pass `data-reset=1` **only** when intentionally re-initializing Data from `data.dbr`. |
+
+> **`data-reset=1` must never stay in a package that ships to the device.**
+> `NativeRamBlock.cpp` reads it on *every* boot (`discardRequested()`:
+> `v == 1 || v == 2`) and drops the overlay's persisted pages, so Data silently
+> reverts to the `data.dbr` seed each time the tablet restarts. Use it for a
+> single recovery flash — to clear a corrupt display preference, for example —
+> then immediately reflash the same image without it. `package_stage4.py`
+> already passes `--no-data-reset`; only reach for the lower-level
+> `package_pl16_v6.py` when a reset is genuinely wanted.
 | `apfs-boot-shim=1` | `1` | Stages `/usr/libexec/apfs_boot_util` shim from the addon. |
 | `disable-watchdogd=1` | `1` | Writes `launchd` override and arms the kernel guard suppressing `watchdogd` critical-exit panics. |
 | `aks=1 aks-sls=3` | `1 / 3` | Enables `AppleKeyStore` software state provider. |
