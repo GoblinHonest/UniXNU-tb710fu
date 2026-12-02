@@ -1,57 +1,98 @@
-﻿# TB710FU / UniXNU clean bring-up
+﻿# TB710FU · Native macOS 27.3 on Lenovo Xiaoxin Pad Pro GT
 
-为 Lenovo TB710FU / SM8650Q-AB 六核设备重新建立的干净适配工程。
+Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) device port bringing native **macOS 27.3 (`26C5035r`, arm64e)** to the **Lenovo Xiaoxin Pad Pro GT (`TB710FU`, Qualcomm Snapdragon 8 Gen 3 / `SM8650Q-AB` 6-core)** — booting directly from internal UFS APFS into a hardware-accelerated **Adreno 750 NativeMetal** desktop (`WindowServer`, `Dock`, `Finder`, `ControlCenter`, `WallpaperAerials`, zero Vulkan / zero Turnip).
 
-**最新结果见 [CURRENT_STATUS.md](CURRENT_STATUS.md)：内核编译、严格预链接、生产加载器解析与UEFI云构建均已通过。**
+> **Authoritative compact status**: see [`STATUS.md`](STATUS.md).
+> **Mainline (`main`)**: hardware-verified Stage 4B v6c full macOS 27.3 Desktop baseline (`1ec0f48`, strict prelink Run `46745335519`).
+> **Active development (`dev`)**: touchscreen (NT36532 SPI + desktop absolute pointer), dual SY7758 backlight PM & power-button sleep/wake, and notch-free display profile.
 
-当前重点是在 GitHub macOS runner 产出可核验的 arm64e 内核。
-硬件启动、UFS、根卷、macOS 用户态与桌面分别验收。
+---
 
-## 云编译
+## Hardware Target
 
-- 框架固定：`UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a`。
-- 系统固定：`macos-27.3-26C5035r`；每条官方命令显式选择此 profile。
-- 主机：GitHub `macos-26`、Xcode 26.6、Python 3.13。
-- Actions → **TB710FU macOS 27 kernel** → Run workflow。
-- `native`：真实编译/链接，使用官方 `--skip-prelink`；不加入原版 kernelcache kext。
-- `prelink`：先编译 native，再运行官方 macOS kernelcache 预链接；闭包另行验证。
-- 日志、源码锁、内核和 SHA-256 保存在本私有仓的 Actions artifact，默认保留三天。
+| Component | Lenovo TB710FU Specification |
+| --- | --- |
+| **SoC** | Qualcomm Snapdragon 8 Gen 3 (`SM8650Q-AB`, 6-core: 1× Cortex-X4 + 3× Cortex-A720 + 2× Cortex-A520) |
+| **GPU** | Qualcomm Adreno 750v2 (`A750`, GMU + HFI + SMMU, DCVS up to 903 MHz) |
+| **Display** | 11.1" 3200 × 2000 LCD (`lenovo,nt36532-wqhd`), dual Silergy SY7758 I2C backlight (`i2c6`/`i2c2` @ `0x2e`) |
+| **Touch** | Novatek NT36532 over QUP1 SE4 SPI (`spi@a90000`, 108-byte point reports) |
+| **Storage** | Internal UFS (`ufshc@1d84000`, APFS System + writable Data volumes) |
+| **PMIC / Keys / Battery** | PMK8550 + PM8550 (SPMI v7 observer keys; ADSP PMIC GLINK battery telemetry) |
+| **Wireless** | Qualcomm WCN7850 (Wi-Fi 7 PCIe + Bluetooth UART) |
+| **OS Profile** | `macos-27.3-26C5035r` (`UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a`) |
 
-UEFI 使用独立的 **TB710FU reviewed UEFI** workflow。它应用 `firmware/overlay` 与
-独立 SimpleFb 修复，再调用官方 `build firmware`；已通过云编译及本地复验，产物为3MiB FD，
-最新按键修复候选run43636909923包含10个必需模块，两个真实FV及14个overlay文件哈希复验通过；
-证据在 `docs/evidence/uefi-input-build.json`。实体按键响应仍需该FD的实机验证，历史构建记录保留。
-首轮 native 已成功，独立校验记录在 `docs/evidence/native-build.json`；完整预链接单独验收。
+---
 
-最小 kernel 构建无需 PAT、平台种子、Data seed 或 trust cache 的 Actions secret。
-默认 `github.token` 只用于源码 API；本机保存的个人令牌不会送入 workflow。
+## Hardware Adaptation Status
 
-## 本地配置检查
+Every status below reflects **actual on-device hardware verification** on TB710FU (never inferred from a compiler-only or prelink-only build):
 
-按官方文档准备主机工具后：
+| Subsystem | Stage | Verified Details |
+| --- | --- | --- |
+| **UEFI & XNU Boot** | **Hardware Verified** | Clean-room UEFI + strict prelinked `kernel.macho` (`26C5035r`), `COM5` USB CDC-ACM live console & diagnostic shell (`ps`, `disp`, `frame`, `gpu`, `bl`, `input`, `ioreg`, `edl`) |
+| **Internal UFS & APFS** | **Hardware Verified** | Boots from internal UFS APFS System volume with persistent writable Data volume (`autoLoginUser`) |
+| **CPU EPSS & L3 DVFS** | **Hardware Verified** | `Tb710fuCpuFreq` (`tb710fu-cpufreq=4`) lifts SM8650 boot floor across all 4 domains (`d0=2265`, `d1=2956`, `d2=3302`, `d3=2956`, `L3=2035 MHz`) |
+| **Display (`GopDisplay`)** | **Hardware Verified** | Native 3200 × 2000 8-bit `BGRA` (`fb-gamma=2`), NEON scanout copy (`1.47 ms` last / `8.58 ms` avg), `0/75` frame capture mismatches |
+| **Adreno 750 GPU (`NativeMetal`)** | **Hardware Verified** | Zero-Vulkan `NativeMetal@60f4f9f` (`stage=9/9 live=1`, `faults=g:0/gmu:0/gpu:0`, DCVS `903 MHz`, 22+ live Metal clients, full colorful macOS Desktop & Dock) |
+| **Battery (ADSP GLINK)** | **Hardware Verified** | `Tb710fuAdsp` + `Tb710fuBattery` (`IOPMPowerSource`), live battery percentage & voltage in menu bar |
+| **Hardware Buttons (SPMI)** | **Hardware Verified** | PMK8550 Power + Vol Down & PM8550 GPIO6 Vol Up over SPMI v7 (`tb710fu-keys=1`) |
+| **Touchscreen (NT36532)** | **In Testing (`dev`)** | SM8650 GCC QUP1 SE4 clock voting, polled GENI SPI fixes, 108-byte point-report decoder, Digitizer (`0x0D/0x04`) + Desktop Absolute Pointer (`0x01/0x02`) |
+| **Backlight & Power Sleep** | **In Testing (`dev`)** | Dual SY7758 (`i2c6`/`i2c2` @ `0x2e`) over GENI I2C with Display PM (`setPowerState`/`applyStateRequest`) and short-press Power sleep/wake |
+| **Audio / Speakers** | **Not Yet Enabled** | CoreAudio HAL output not yet integrated (volume HUD appears without audio slider level until an output device is published) |
+| **Wi-Fi / Bluetooth / Camera** | **Not Yet Enabled** | Planned after interactive desktop, touch, and sleep/wake are stabilized |
+
+---
+
+## Architecture & Repository Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `board.toml`, `configs/`, `hardware.toml`, `soc/` | Pinned TB710FU board profile, SM8650Q-AB 6-core facts, and XNU defconfig |
+| `upstream.lock.json`, `manifests/baseline.lock.json` | Pinned UniXNU commit, macOS `26C5035r` kernelcache digest, and L0 baseline lock |
+| `package/Tb710fuA750/` | Adreno 750v2 GMU/HFI/SMMU/DCVS kernel driver (`libTb710fuA750.a`) |
+| `package/GopDisplayStart.cpp`, `package/GopDisplaySupport.cpp` | macOS 27 `IOMobileFramebufferLegacy` runtime vtable adoption, scanout, PM hooks, and `frame` thumbnail capture |
+| `package/Tb710fuInput/` | NT36532 GENI SPI touchscreen + absolute pointer, SPMI hardware buttons, shared QUP1 clock voter, and dual SY7758 GENI I2C backlight PM |
+| `package/Tb710fuAdsp/`, `package/Tb710fuPower/` | ADSP PAS/GLINK transport and `IOPMPowerSource` battery driver |
+| `package/Tb710fuCpuFreq.cpp`, `package/Tb710fuEthernet.cpp` | SM8650 EPSS/L3 frequency scaling and synthetic `en0` for `clocksyncd` |
+| `package/Tb710fuUsbCdc/` | DWC3 USB CDC-ACM early console, panic loop, and interactive COM5 diagnostic shell |
+| `package/Tb710fuSourceStorage/`, `package/Source*.cpp` | Internal UFS + APFS root binding (`libTb710fuSourceStorage.a`) |
+| `scripts/build-tb710fu-*.py` | Reproducible per-archive XNU build & ABI/PAC audit scripts |
+| `scripts/check-tb710fu-*.py` | Host-side C unit tests and ABI contract checks |
+| `patches/` | Scoped XNU and pre-OS compatibility patches (clean-room, zero legacy GPU) |
+| `.github/workflows/` | Cloud CI workflows for native kernel, strict prelink, L3 NativeMetal addon, Data seed, and UEFI |
+
+---
+
+## Cloud Build Workflows (GitHub Actions)
+
+All macOS arm64e builds run on GitHub `macos-26` runners (Xcode 26.6, Python 3.13) without committing any Apple binaries, IPSW members, credentials, or signing keys:
+
+1. **`macos-kernel.yml`** — Builds the native arm64e XNU kernel and all TB710FU static driver archives (`libTb710fuCdcLog.a`, `libTb710fuSourceStorage.a`, `libTb710fuMacos27Services.a`, `libTb710fuGopDisplay.a`, `libTb710fuA750.a`, `libTb710fuPower.a`, `libTb710fuAdsp.a`, `libTb710fuInput.a`).
+2. **`macos-prelink.yml`** — Consumes a `native_run_id` and runs official `XnuPrelink` against macOS 27.3 (`26C5035r`) to produce the bootable prelinked `kernel.macho` (~143 MB).
+3. **`macos-gpu-addon.yml`** — Builds the zero-Vulkan L3 `NativeMetal` Metal bundle (`AGXMetalA750.bundle` / `gpuaddon.bin`) and trustcache.
+4. **`macos-userdata.yml`** — Builds a clean APFS `data.dbr` seed image with optional local user auto-login provisioning.
+5. **`uefi-firmware.yml`** — Builds the reviewed 3 MiB TB710FU UEFI FD image (`firmware/overlay`).
+
+### Local Host Checks (Linux / WSL / macOS)
 
 ```sh
-git clone https://github.com/UniXNU/UniXNU .work/UniXNU
-git -C .work/UniXNU checkout --detach 0c1bac3d51a3009dca1708b15a5198f4b43d057a
-python3 tools/ci_kernel.py configure
-python3 tools/ci_kernel.py native
+python3 scripts/check-tb710fu-input-host.py
+python3 scripts/check-gop-display-abi.py
+python3 scripts/check-gop-display-layout.py
 ```
 
-Windows 可做配置检查；内核编译在 macOS 云端进行。`.work` 中的源码、缓存和日志不入 Git。
+---
 
-## 文件归属
+## Key Technical Notes
 
-| 文件 | 用途 |
-| --- | --- |
-| `board.toml`、`configs/` | 最小 TB710FU/macOS 配置，不带他机驱动或内存占位值 |
-| `soc/`、`hardware.toml` | SoC 身份与硬件事实清单；六核裁剪不污染通用 SoC |
-| `patches/pre-os/` | 官方 boot-progress 的上下文依赖，不启用 SM8550 电源实现 |
-| `patches/xnu/` | 两个可选功能 gate；无空桩或伪造安全结果 |
-| `upstream.lock.json` | 顶层版本锁；官方依赖锁是另一个 TOML `unixnu.lock` |
-| `porting.toml` | 按官方等级维护的适配记录 |
-| `docs/CLEAN_REBUILD.md` | 错误根因、重建决定与后续顺序 |
-| `docs/HARDWARE.md` | 可复用与待复核的板级资料 |
+- **4 KiB XNU vs. 16 KiB APFS `decmpfs`**: Never apply single-page `text-fixup` patches into compressed dyld shared cache pages on 4 KiB XNU — modifying 1 of 4 pages inside a 16 KiB `decmpfs` block causes `apfs_pagein` `error 94` (`EAUTH`) SHA-256 verification failures. Without `text-fixup`, `WindowServer` natively presents 100% 8-bit `BGRA` surfaces.
+- **Display Gamma & Scanout Speed**: Use `fb-gamma=2` (native sRGB bypass + NEON copy at ~1.5 ms/frame) rather than `fb-gamma=1` (scalar table lookup + double-gamma washout at ~36 ms/frame).
+- **QUP1 Clock Voting**: Accessing SM8650 QUP1 serial engines (`spi4 @ 0xa90000`, `i2c6 @ 0xa98000`, `i2c2 @ 0xa88000`) requires voting `0x152008` (wrapper common bits `21:18` + engine bit) and polling the branch CBCRs (`0x123000`/`0x118000`) before touching GENI MMIO; unclocked reads raise a synchronous hardware bus abort.
 
-旧目录 `D:/unixnu-tb710fu-plan` 保留供取证。当前任务不运行设备命令、签名、刷写或分区操作。
+---
 
-官方文档：[macOS](https://unixnu.com/zh/porting/macos)、[构建](https://unixnu.com/zh/building)、[启动验收](https://unixnu.com/zh/porting/bring-up)。
+## Credits & References
+
+- **[UniXNU](https://github.com/UniXNU/UniXNU)** — Core Darwin/XNU ARM64e framework, `GopFramebuffer`, `AppleKeyStoreState`, `SoftwareAES`, and `NativeMetal` architecture.
+- **[caihong (OPD2404 / SM8650)](https://github.com/UniXNU/UniXNU)** — Reference SM8650 QUP1 clock voting, absolute desktop pointer HID, and display power-management patterns.
+- **[fakerUZI/tb710fu-macos](https://github.com/fakerUZI/tb710fu-macos)** — TB710FU hardware-verified GENI SPI polling and 108-byte Novatek NT36532 point-report decoding patches (`patches/touch-input/0001-touch-spi-and-point-reports.patch`), and GENI I2C backlight diagnostics.
