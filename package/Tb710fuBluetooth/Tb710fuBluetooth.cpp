@@ -53,6 +53,10 @@
 #include "Tb710fuBluetoothPower.h"
 #include "Tb710fuBluetoothQca.h"
 
+/* Tb710fuBluetoothWcnPmu.cpp: installs the WCN7850 board-rail provider this file's power stage
+ * asks for through tb710fu_bluetooth_rail_provider(). */
+extern void tb710fu_wcn_pmu_install(void);
+
 /* Evidence, for a later ioreg/COM5 read: [0] stage (negative = the stage that failed), [1] last error,
  * [2] QUP2 wrapper hardware version, [3] SE protocol id, [4] tx FIFO words | rx FIFO words << 16,
  * [5] GCC RCG command word, [6] GCC RCG cfg, [7] GCC branch register, [8] baud, [9] clock divider,
@@ -1028,6 +1032,10 @@ extern "C" void tb710fu_bluetooth_probe(void)
         printf("TB710FU BT: not requested (add bt=1..4)\n");
         return;
     }
+    /* Install the WCN7850 board-rail provider before the worker starts. Tb710fuBluetoothPower.c
+     * documents this hook and bt=2 proved it is load-bearing: with bt_en pulsed the first HCI
+     * Reset still timed out, which is what an unpowered module looks like from the UART. */
+    tb710fu_wcn_pmu_install();
     if (gCfg.speed && gCfg.speed != TB_BT_INIT_SPEED) {
         TbBtClockPlan fast = {};
         if (tb_bt_clock_plan(gCfg.speed, &fast)) {

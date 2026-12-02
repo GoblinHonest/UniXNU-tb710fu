@@ -26,6 +26,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # same way build-tb710fu-macos27-services.py does; build outputs stay in the materialised tree (ROOT).
 DEVICE = Path(os.environ['UNIXNU_DEVICE']).resolve() if os.environ.get('UNIXNU_DEVICE') else ROOT
 PACKAGE = DEVICE / 'package/Tb710fuBluetooth'
+# The WCN7850 rail table and RPMH encoder live in the Wi-Fi package; the Bluetooth archive
+# builds its own copy of the source rather than linking the Wi-Fi archive.
+TREE_WIFI = DEVICE / 'package/Tb710fuWifi'
 OUT = ROOT / 'build/tb710fu-bt'
 
 RECORD_C = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
@@ -36,8 +39,12 @@ C_SOURCES = [
     PACKAGE / 'Tb710fuBluetoothHci.c',
     PACKAGE / 'Tb710fuBluetoothQca.c',
     PACKAGE / 'Tb710fuBluetoothPower.c',
+    # Shared WCN7850 rail table + RPMH encoder; also built into the Wi-Fi archive, but this
+    # archive needs its own copy because each one links independently.
+    TREE_WIFI / 'Tb710fuWcnPmu.c',
 ]
-CPP_SOURCES = [PACKAGE / 'Tb710fuBluetooth.cpp']
+CPP_SOURCES = [PACKAGE / 'Tb710fuBluetooth.cpp',
+               PACKAGE / 'Tb710fuBluetoothWcnPmu.cpp']
 HEADERS = [
     PACKAGE / 'Tb710fuBluetoothBoard.h',
     PACKAGE / 'Tb710fuBluetoothGeni.h',
@@ -210,7 +217,11 @@ def main():
     archive = OUT / ARCHIVE_NAME
     archive.unlink(missing_ok=True)
     objects, commands = [], {}
-    includes = [PACKAGE, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
+    includes = [PACKAGE, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern',
+                # Tb710fuBluetoothWcnPmu.cpp drives the module's board rails through the same
+                # RPMH helper and rail table the Wi-Fi package uses.
+                tree / 'package/Tb710fuWifi',
+                tree / 'package/Tb710fuUsbCdc']
 
     for source in C_SOURCES:
         output = OUT / (source.stem + '.o')
