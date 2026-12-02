@@ -163,7 +163,10 @@ def main():
     archive.unlink(missing_ok=True)
     slots = generate_slots(OUT)
     objects, commands = [], {}
-    includes = [PACKAGE, OUT]
+    includes = [PACKAGE, OUT,
+                # Tb710fuWcnPmu.c reuses CdcQcomRpmh.h, the RPMH transaction helper the USB
+                # CDC transport already drives its own rails with on this board.
+                DEVICE / 'package/Tb710fuUsbCdc']
 
     for source in C_SOURCES + BSD_SOURCES:
         output = OUT / (source.stem + '.o')
