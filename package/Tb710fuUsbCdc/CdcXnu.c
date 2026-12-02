@@ -82,6 +82,11 @@ extern void tb710fu_backlight_report(void)
  * weak_import: the USB archive has to link whether or not that driver is built in. */
 extern volatile uint32_t native_ufs_dpu_smmu[24]
     __attribute__((weak_import));
+/* How far the DPU table build got: 0x8000000N succeeded on bank N, 0xdead000n names the step that
+ * refused it, 0 means the survey ran but dpuEnable was never called. Weak for the same reason as
+ * the survey words above. */
+extern volatile uint32_t native_ufs_dpu_state
+    __attribute__((weak_import));
 extern bool tb710fu_backlight_power(bool on)
     __attribute__((weak_import));
 extern int tb710fu_backlight_set_level(uint32_t level)
@@ -1696,10 +1701,19 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
      * in, so the address, not the value, says whether the datum exists. */
     if (&native_ufs_dpu_smmu) {
         const uint32_t idr = native_ufs_dpu_smmu[0], found = native_ufs_dpu_smmu[4];
-        cdc_log("TB710FU CDC: dpu idr=%08x found=%08x s2cr=%08x cbar=%08x sctlr=%08x "
-                "ttbr0=%08x tcr=%08x\n",
+        /* The slot indices are spelled out because the previous version's labels did not match the
+         * values it passed: the word printed as "cbar" was [7], and "ttbr0"/"tcr" were [10]/[12],
+         * which the survey never fills. Reading that line as if the labels were right suggested the
+         * context bank had no address, when the value the gate actually tests was present and the
+         * gate passed. Each name below is the register the survey stored in that slot:
+         *   [6] S2CR of the display's stream    [7] cb+0x24  (CBAR/TTBR0 type field the gate tests)
+         *   [8] cb+0x30 (TCR)                   [9] cb+0x00  (SCTLR)
+         * and state says how far dpuEnable got: 0x8000000N succeeded on bank N, 0xdead000n names the
+         * step that refused, 0 means the survey ran but dpuEnable was never called. */
+        cdc_log("TB710FU CDC: dpu idr=%08x found=%08x s2cr=%08x cb24=%08x sctlr=%08x "
+                "tcr=%08x state=%08x\n",
                 idr, found, native_ufs_dpu_smmu[6], native_ufs_dpu_smmu[7],
-                native_ufs_dpu_smmu[9], native_ufs_dpu_smmu[10], native_ufs_dpu_smmu[12]);
+                native_ufs_dpu_smmu[9], native_ufs_dpu_smmu[8], native_ufs_dpu_state);
         /* Reproduce startDirect()'s five gates from the surveyed words so the log names the one
          * that failed instead of leaving it to be re-derived. */
         const uint32_t banks = (idr >> 16) & 0xff, bank = found >> 16;
