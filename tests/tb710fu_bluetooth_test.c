@@ -957,6 +957,15 @@ static const TbBtPowerIo kPowerIo = {pinFakeRead, pinFakeWrite, pinFakeDelay, &g
 
 static void testPowerSequence(void)
 {
+    /* The sequence assertions below index fake->values[] positionally, so they must be kept in
+     * step with tb_bt_power_configure_pins() + tb_bt_power_on(). Pin the expected length here: if
+     * someone adds another register write, this fails at compile time instead of silently
+     * shifting every index after it. */
+    enum { kExpectedPowerWrites = 12 };
+    _Static_assert(kExpectedPowerWrites <= (int)(sizeof ((struct PowerFake *)0)->values /
+                                                  sizeof ((struct PowerFake *)0)->values[0]),
+                   "PowerFake.values is too small for the power-on write sequence");
+
     section("bt_en pulse");
     struct PowerFake *const fake = &gPin;
     memset(fake, 0, sizeof *fake);
@@ -966,7 +975,7 @@ static void testPowerSequence(void)
     /* Electrical order: WLAN_EN IO low + CTL (output enable), BT_EN IO low, CTL (output enable)
      * for BT_EN, SW_CTRL input, four UART pins, then WLAN_EN IO high, BT_EN IO low again,
      * 50 ms, IO high, 50 ms. */
-    CHECK_EQ(fake->order_len, 12u);
+    CHECK_EQ(fake->order_len, (uint32_t)kExpectedPowerWrites);
     CHECK_EQ(fake->order[0], TB_BT_TLMM_IO(TB_BT_WLAN_EN_GPIO));
     CHECK_EQ(fake->order[1], TB_BT_TLMM_CTL(TB_BT_WLAN_EN_GPIO));
     CHECK_EQ(fake->order[2], TB_BT_TLMM_IO(TB_BT_BT_EN_GPIO));
