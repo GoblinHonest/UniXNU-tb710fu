@@ -117,22 +117,38 @@ lba_bytes = 4096
 # the macOS Data seed (~21.8 MiB), the TrustCache (~451 KiB) and future addons while staying
 # inside the vendor_boot partition budget.
 size_mib = 86
-# Gate 1 clean GopFramebuffer + CPU-present & input boot-args (zero legacy GPU stack).
-# To switch to NativeMetal in L2/L3, remove "offline-legacy-cpu-present=1" and add the
-# NativeMetal presentation/GPU switches here without modifying patches/xnu/core/.
+# Canonical macOS 27.3 Desktop boot-args (single source of truth; tools/tb710fu_bootargs.py
+# reads this list so packaging never drops battery, GPU DVFS, 60 Hz vsync, touch, or panic guards).
 kernel_args = [
+  "-v",
+  "serial=3",
+  "debug=0x14e",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "use_contiguous_hint=0",
   "native-source-storage=1",
   "native-ufs-root=1",
   "tb710fu-cdc=1",
-  "sheng-data-persist=2",
+  "kc-segment-release=0",
+  "tb710fu-root-partition=unixnu",
   "smp=1",
   "armcpu-spi-ipi=1",
   "armcpu-self-ipi=1",
+  "sheng-data-persist=2",
+  "data-persist=2",
+  "apfs-boot-shim=1",
+  "disable-watchdogd=1",
   "aks=1",
   "aks-sls=3",
-  "disable-watchdogd=1",
-  "apfs-boot-shim=1",
+  "no-lc=1",
+  "timebase-hz=24000000",
+  "kern.maxvnodes=65536",
+  "ml-timeout-sched-preemption=0",
+  "sched_preemption_disable_debug_mode=0",
+  "ml-timeout-interrupt-masked=0",
+  "interrupt-masked-debug-mode=0",
   "tb710fu-gop=1",
+  "tb710fu-gop-settle=20000",
   "offline-legacy-gop=1",
   "offline-legacy-validate=1",
   "offline-legacy-transfer=1",
@@ -140,11 +156,21 @@ kernel_args = [
   "offline-legacy-phase=4",
   "offline-legacy-register=1",
   "offline-legacy-cpu-present=1",
-  "vsync=120",
+  "vsync=60",
   "vsync-fixed=1",
   "fb-half=2",
+  "fb-gamma=2",
+  "gpu-power=9",
+  "gpu-metal=1",
+  "gpu-addon=1",
+  "gpu-bundle-system=1",
+  "gpu-stock-dvfs=1",
+  "adsp=2",
+  "battery=1",
+  "tb710fu-cpufreq=4",
+  "tb710fu-touch=3",
   "tb710fu-keys=1",
-  "tb710fu-touch=0",
+  "tb710fu-backlight=1",
 ]
 # Do not inject text-fixup0 for dyld_shared_cache_arm64e.03+0x5de1134 on 4 KiB XNU:
 # patching 1 of 4 pages inside a 16 KiB APFS decmpfs block triggers EAUTH (error 94)

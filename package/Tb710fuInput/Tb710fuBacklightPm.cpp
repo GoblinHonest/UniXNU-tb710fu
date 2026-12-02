@@ -677,9 +677,9 @@ extern "C" bool tb710fu_backlight_power(bool on)
         IOLockUnlock(lock);
         return true;
     }
-    if (!on) {
-        tb710fu_gop_blank_now();
-    }
+    /* Physical SY7758 LEDs extinguish immediately on kOpPowerOff, so keep the
+     * last rendered GOP scanout intact instead of painting 25.6 MiB solid black;
+     * waking then shows the frame immediately without a lit-black flash. */
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
     if (gBlLastResult == 0) {
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
