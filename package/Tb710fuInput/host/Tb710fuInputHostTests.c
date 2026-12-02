@@ -642,19 +642,23 @@ static void test_hid(void)
     int i;
 
     CHECK_EQ(tb710fu_hid_report_bits(tb710fu_hid_touch_descriptor,
-                                    tb710fu_hid_touch_descriptor_bytes, 0u),
-             TB710FU_HID_TOUCH_BYTES * 8u);
+                                    tb710fu_hid_touch_descriptor_bytes,
+                                    TB710FU_HID_TOUCH_REPORT_ID),
+             TB710FU_HID_TOUCH_PAYLOAD_BYTES * 8u);
     CHECK_EQ(tb710fu_hid_report_bits(tb710fu_hid_keys_descriptor,
                                      tb710fu_hid_keys_descriptor_bytes, 0u),
              TB710FU_HID_KEY_BYTES * 8u);
     {
-        static const uint8_t touch_application[] = {0x05u, 0x0du, 0x09u, 0x04u, 0xa1u, 0x01u};
+        static const uint8_t touch_application[] = {0x05u, 0x0du, 0x09u, 0x04u, 0xa1u, 0x01u, 0x85u, 0x03u};
+        static const uint8_t touch_valid_usage[] = {0x09u, 0x47u, 0x81u, 0x02u};
         static const uint8_t key_application[] = {0x05u, 0x01u, 0x09u, 0x06u, 0xa1u, 0x01u};
         static const uint8_t consumer_collection[] = {0x05u, 0x0cu, 0x09u, 0x01u, 0xa1u, 0x02u};
         static const uint8_t consumer_usages[] = {0x09u, 0x30u, 0x09u, 0xe9u, 0x09u, 0xeau};
 
         CHECK(contains_bytes(tb710fu_hid_touch_descriptor, tb710fu_hid_touch_descriptor_bytes,
                              touch_application, sizeof(touch_application)));
+        CHECK(contains_bytes(tb710fu_hid_touch_descriptor, tb710fu_hid_touch_descriptor_bytes,
+                             touch_valid_usage, sizeof(touch_valid_usage)));
         CHECK(contains_bytes(tb710fu_hid_keys_descriptor, tb710fu_hid_keys_descriptor_bytes,
                              key_application, sizeof(key_application)));
         CHECK(contains_bytes(tb710fu_hid_keys_descriptor, tb710fu_hid_keys_descriptor_bytes,
@@ -664,19 +668,15 @@ static void test_hid(void)
     }
     CHECK_EQ(tb710fu_hid_report_bits(tb710fu_hid_keys_descriptor, 4u, 0u), 0u);
 
-    /* The logical maxima really are the panel extent, in two-byte items. */
+    /* Every finger collection declares normalized 0..32767 logical maxima. */
     {
-        const uint8_t x_max[3] = {0x26u, 0x7Fu, 0x0Cu};
-        const uint8_t y_max[3] = {0x26u, 0xCFu, 0x07u};
-        unsigned found_x = 0u;
-        unsigned found_y = 0u;
+        const uint8_t norm_max[3] = {0x26u, 0xFFu, 0x7Fu};
+        unsigned found_max = 0u;
 
         for (i = 0; i + 3 <= (int)tb710fu_hid_touch_descriptor_bytes; ++i) {
-            if (memcmp(&tb710fu_hid_touch_descriptor[i], x_max, 3u) == 0) found_x++;
-            if (memcmp(&tb710fu_hid_touch_descriptor[i], y_max, 3u) == 0) found_y++;
+            if (memcmp(&tb710fu_hid_touch_descriptor[i], norm_max, 3u) == 0) found_max++;
         }
-        CHECK_EQ(found_x, TB710FU_HID_TOUCH_MAX_CONTACTS);
-        CHECK_EQ(found_y, TB710FU_HID_TOUCH_MAX_CONTACTS);
+        CHECK_EQ(found_max, TB710FU_HID_TOUCH_MAX_CONTACTS);
     }
 
     for (i = 0; i < (int)TB710FU_HID_TOUCH_MAX_CONTACTS; ++i) {
@@ -691,36 +691,40 @@ static void test_hid(void)
     contacts[0].y = 567u;
     contacts[1].id = 4u;
     contacts[1].active = 1;
-    contacts[1].x = 3199u;
-    contacts[1].y = 1999u;
+    contacts[1].x = 32767u;
+    contacts[1].y = 16384u;
     length = tb710fu_hid_touch_report(contacts, 2u, report, sizeof(report));
     CHECK_EQ(length, TB710FU_HID_TOUCH_BYTES);
-    CHECK_EQ(report[0], 2u);
-    CHECK_EQ(report[1], 3u);
-    CHECK_EQ(report[2], 0x03u);
+    CHECK_EQ(report[0], TB710FU_HID_TOUCH_REPORT_ID);
+    CHECK_EQ(report[1], 0x03u);   /* finger 0: TipSwitch + TouchValid */
+    CHECK_EQ(report[2], 3u);      /* finger 0: Contact ID */
     CHECK_EQ(report[3], 0xD2u);
     CHECK_EQ(report[4], 0x04u);
     CHECK_EQ(report[5], 0x37u);
     CHECK_EQ(report[6], 0x02u);
-    CHECK_EQ(report[7], 4u);
-    CHECK_EQ(report[9], 0x7Fu);   /* X of the second finger, low byte 3199 */
-    CHECK_EQ(report[10], 0x0Cu);
-    CHECK_EQ(report[11], 0xCFu);  /* Y of the second finger, low byte 1999 */
-    CHECK_EQ(report[12], 0x07u);
-    for (i = 13; i < (int)TB710FU_HID_TOUCH_BYTES; ++i) CHECK_EQ(report[i], 0u);
+    CHECK_EQ(report[7], 0x03u);   /* finger 1: TipSwitch + TouchValid */
+    CHECK_EQ(report[8], 4u);      /* finger 1: Contact ID */
+    CHECK_EQ(report[9], 0xFFu);   /* X = 32767 */
+    CHECK_EQ(report[10], 0x7Fu);
+    CHECK_EQ(report[11], 0x00u);  /* Y = 16384 */
+    CHECK_EQ(report[12], 0x40u);
+    for (i = 13; i < (int)TB710FU_HID_TOUCH_BYTES - 1; ++i) CHECK_EQ(report[i], 0u);
+    CHECK_EQ(report[TB710FU_HID_TOUCH_BYTES - 1u], 2u); /* trailing Contact Count */
 
-    /* An inactive contact is omitted, not emitted with a stale position. */
+    /* Explicit tip-up contact (active=0 with non-zero ID) emits TouchValid=1, Tip=0 (0x02). */
     contacts[0].active = 0;
     length = tb710fu_hid_touch_report(contacts, 1u, report, sizeof(report));
     CHECK_EQ(length, TB710FU_HID_TOUCH_BYTES);
-    CHECK_EQ(report[1], 0u);
-    CHECK_EQ(report[2], 0u);
+    CHECK_EQ(report[1], 0x02u);
+    CHECK_EQ(report[2], 3u);
+    CHECK_EQ(report[TB710FU_HID_TOUCH_BYTES - 1u], 1u);
 
     CHECK_EQ(tb710fu_hid_touch_report(contacts, 2u, report, TB710FU_HID_TOUCH_BYTES - 1u), 0u);
     CHECK_EQ(tb710fu_hid_touch_report(NULL, 1u, report, sizeof(report)), 0u);
     /* An empty frame is a valid all-lifted report, not an error. */
     CHECK_EQ(tb710fu_hid_touch_report(NULL, 0u, report, sizeof(report)), TB710FU_HID_TOUCH_BYTES);
-    CHECK_EQ(report[0], 0u);
+    CHECK_EQ(report[0], TB710FU_HID_TOUCH_REPORT_ID);
+    CHECK_EQ(report[TB710FU_HID_TOUCH_BYTES - 1u], 0u);
 
     CHECK_EQ(tb710fu_hid_key_report(0u, keys, sizeof(keys)), 1u);
     CHECK_EQ(keys[0], 0u);

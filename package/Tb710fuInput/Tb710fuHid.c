@@ -22,7 +22,7 @@
 #define DIGITIZER_TOUCH_SCREEN  0x04u
 #define DIGITIZER_FINGER        0x22u
 #define DIGITIZER_TIP_SWITCH    0x42u
-#define DIGITIZER_IN_RANGE      0x32u
+#define DIGITIZER_TOUCH_VALID   0x47u
 #define DIGITIZER_CONTACT_ID    0x51u
 #define DIGITIZER_CONTACT_COUNT 0x54u
 #define DESKTOP_X               0x30u
@@ -36,44 +36,38 @@
 #define INPUT_DATA_VAR_ABS      0x02u
 #define INPUT_CONST_VAR_ABS     0x03u
 
-/* Per finger: Contact Identifier (8) + Tip/In Range (2) + padding (6) +
- * X (16) + Y (16). */
-#define FINGER_BITS (8u + 2u + 6u + 16u + 16u)
-
-/* One finger collection. Repeated ten times; the page switch to Desktop for
- * X/Y and back to Digitizer is part of the block so the repetition stays
- * self-contained. */
+/* Native macOS 27.3 ten-finger Touch Screen collection (matches UniXNU
+ * NativeHidInput.cpp): Tip Switch (0x42), Touch Valid / Confidence (0x47),
+ * Contact Identifier (0x51), normalized X/Y (0..32767), trailing Contact Count
+ * (0x54). Without Touch Valid=1, IOHIDEventDriver treats contacts as palm. */
 #define FINGER_COLLECTION                                                        \
     HID_USAGE, DIGITIZER_FINGER,                                                 \
     HID_COLLECTION, 0x02,                     /* Logical */                      \
-      HID_USAGE, DIGITIZER_CONTACT_ID,                                           \
-      HID_LOGICAL_MIN, 0x00,                                                     \
-      HID_LOGICAL_MAX, 0x7F,                                                     \
-      HID_REPORT_SIZE, 8,                                                        \
-      HID_REPORT_COUNT, 1,                                                       \
-      HID_INPUT, INPUT_DATA_VAR_ABS,                                             \
       HID_USAGE, DIGITIZER_TIP_SWITCH,                                           \
-      HID_USAGE, DIGITIZER_IN_RANGE,                                             \
       HID_LOGICAL_MIN, 0x00,                                                     \
       HID_LOGICAL_MAX, 0x01,                                                     \
       HID_REPORT_SIZE, 1,                                                        \
-      HID_REPORT_COUNT, 2,                                                       \
+      HID_REPORT_COUNT, 1,                                                       \
+      HID_INPUT, INPUT_DATA_VAR_ABS,                                             \
+      HID_USAGE, DIGITIZER_TOUCH_VALID,                                          \
       HID_INPUT, INPUT_DATA_VAR_ABS,                                             \
       HID_REPORT_SIZE, 6,                                                        \
       HID_REPORT_COUNT, 1,                                                       \
       HID_INPUT, INPUT_CONST_VAR_ABS,                                            \
+      HID_USAGE, DIGITIZER_CONTACT_ID,                                           \
+      HID_REPORT_SIZE, 8,                                                        \
+      HID_REPORT_COUNT, 1,                                                       \
+      HID_LOGICAL_MIN, 0x00,                                                     \
+      0x26, 0xFF, 0x00,                       /* Logical Maximum 255 */          \
+      HID_INPUT, INPUT_DATA_VAR_ABS,                                             \
       HID_USAGE_PAGE, HID_PAGE_DESKTOP,                                          \
       HID_USAGE, DESKTOP_X,                                                      \
       HID_LOGICAL_MIN, 0x00,                                                     \
-      0x26, 0x7F, 0x0C,                       /* Logical Maximum 3199 */           \
+      0x26, 0xFF, 0x7F,                       /* Logical Maximum 32767 */        \
       HID_REPORT_SIZE, 16,                                                       \
       HID_REPORT_COUNT, 1,                                                       \
       HID_INPUT, INPUT_DATA_VAR_ABS,                                             \
       HID_USAGE, DESKTOP_Y,                                                      \
-      HID_LOGICAL_MIN, 0x00,                                                     \
-      0x26, 0xCF, 0x07,                       /* Logical Maximum 1999 */           \
-      HID_REPORT_SIZE, 16,                                                       \
-      HID_REPORT_COUNT, 1,                                                       \
       HID_INPUT, INPUT_DATA_VAR_ABS,                                             \
       HID_USAGE_PAGE, HID_PAGE_DIGITIZER,                                        \
     HID_END_COLLECTION
@@ -82,18 +76,18 @@ const uint8_t tb710fu_hid_touch_descriptor[] = {
     HID_USAGE_PAGE, HID_PAGE_DIGITIZER,
     HID_USAGE, DIGITIZER_TOUCH_SCREEN,
     HID_COLLECTION, 0x01,                        /* Application */
-    /* Contact count, absolute, 0..10 */
-    HID_USAGE, DIGITIZER_CONTACT_COUNT,
-    HID_LOGICAL_MIN, 0x00,
-    HID_LOGICAL_MAX, 0x0A,
-    HID_REPORT_SIZE, 8,
-    HID_REPORT_COUNT, 1,
-    HID_INPUT, INPUT_DATA_VAR_ABS,
+    0x85, TB710FU_HID_TOUCH_REPORT_ID,           /* Report ID 3 */
 
     FINGER_COLLECTION, FINGER_COLLECTION, FINGER_COLLECTION, FINGER_COLLECTION,
     FINGER_COLLECTION, FINGER_COLLECTION, FINGER_COLLECTION, FINGER_COLLECTION,
     FINGER_COLLECTION, FINGER_COLLECTION,
 
+    HID_USAGE, DIGITIZER_CONTACT_COUNT,
+    HID_REPORT_SIZE, 8,
+    HID_REPORT_COUNT, 1,
+    HID_LOGICAL_MIN, 0x00,
+    0x26, 0xFF, 0x00,                            /* Logical Maximum 255 */
+    HID_INPUT, INPUT_DATA_VAR_ABS,
     HID_END_COLLECTION,
 };
 const uint8_t tb710fu_hid_keys_descriptor[] = {
@@ -197,29 +191,35 @@ unsigned tb710fu_hid_touch_report(const struct tb710fu_hid_contact *contacts, un
     if (count > TB710FU_HID_TOUCH_MAX_CONTACTS) return 0;
     if (count != 0u && !contacts) return 0;
     memset(report, 0, bytes);
-    writer.report = report;
-    writer.bytes = bytes;
+    report[0] = TB710FU_HID_TOUCH_REPORT_ID;
+    writer.report = report + 1u;
+    writer.bytes = bytes - 1u;
     writer.bit = 0u;
     writer.overflow = 0;
 
-    put_bits(&writer, count, 8u);
     for (i = 0u; i < TB710FU_HID_TOUCH_MAX_CONTACTS; ++i) {
         const struct tb710fu_hid_contact *contact = i < count ? &contacts[i] : NULL;
+        uint16_t x, y;
+        uint32_t flags;
 
-        if (!contact || !contact->active) {
-            put_bits(&writer, 0u, 8u);   /* no identifier, tip and range clear */
+        if (!contact || (contact->id == 0u && !contact->active)) {
+            put_bits(&writer, 0u, 8u);
             put_bits(&writer, 0u, 8u);
             put_bits(&writer, 0u, 16u);
             put_bits(&writer, 0u, 16u);
             continue;
         }
-        put_bits(&writer, contact->id & 0x7Fu, 8u);
-        put_bits(&writer, 0x3u, 2u);      /* tip switch + in range */
-        put_bits(&writer, 0u, 6u);        /* padding */
-        put_bits(&writer, (uint32_t)contact->x & 0xFFFFu, 16u);
-        put_bits(&writer, (uint32_t)contact->y & 0xFFFFu, 16u);
+        x = contact->x > TB710FU_HID_TOUCH_NORM_MAX ? TB710FU_HID_TOUCH_NORM_MAX : contact->x;
+        y = contact->y > TB710FU_HID_TOUCH_NORM_MAX ? TB710FU_HID_TOUCH_NORM_MAX : contact->y;
+        flags = contact->active ? 0x03u : 0x02u; /* bit0=TipSwitch, bit1=TouchValid */
+        put_bits(&writer, flags, 2u);
+        put_bits(&writer, 0u, 6u);
+        put_bits(&writer, contact->id, 8u);
+        put_bits(&writer, (uint32_t)x, 16u);
+        put_bits(&writer, (uint32_t)y, 16u);
     }
-    if (writer.overflow || writer.bit != TB710FU_HID_TOUCH_BYTES * 8u) return 0;
+    put_bits(&writer, count, 8u);
+    if (writer.overflow || writer.bit != TB710FU_HID_TOUCH_PAYLOAD_BYTES * 8u) return 0;
     return TB710FU_HID_TOUCH_BYTES;
 }
 

@@ -29,10 +29,13 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define TB710FU_HID_TOUCH_BYTES       61u
-#define TB710FU_HID_TOUCH_MAX_CONTACTS 10u
-#define TB710FU_HID_TOUCH_LOGICAL_X   3199u
-#define TB710FU_HID_TOUCH_LOGICAL_Y   1999u
+#define TB710FU_HID_TOUCH_REPORT_ID     3u
+#define TB710FU_HID_TOUCH_BYTES         62u
+#define TB710FU_HID_TOUCH_PAYLOAD_BYTES 61u
+#define TB710FU_HID_TOUCH_MAX_CONTACTS  10u
+#define TB710FU_HID_TOUCH_LOGICAL_X     3199u
+#define TB710FU_HID_TOUCH_LOGICAL_Y     1999u
+#define TB710FU_HID_TOUCH_NORM_MAX      32767u
 
 #define TB710FU_HID_KEY_BYTES         1u
 #define TB710FU_HID_POINTER_BYTES     5u
@@ -44,9 +47,9 @@
 
 struct tb710fu_hid_contact {
     uint8_t id;
-    int active;         /* tip switch + in range */
-    uint16_t x;
-    uint16_t y;
+    int active;         /* 1 = tip down + touch valid (0x03), 0 = tip up + touch valid (0x02) */
+    uint16_t x;         /* normalized 0..32767 */
+    uint16_t y;         /* normalized 0..32767 */
 };
 
 extern const uint8_t tb710fu_hid_touch_descriptor[];

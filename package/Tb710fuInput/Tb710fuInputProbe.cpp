@@ -611,16 +611,17 @@ const OSMetaClass *ensure_hid_metaclass()
     device->setProperty("VersionNumber", 0x0100, 32);
     device->setProperty("Transport", kind == kHidKeys ? "SPMI" : "SPI");
     if (kind == kHidTouch) {
-        /* AppleMultitouchHIDService's personality carries a hard
-         * Manufacturer=Apple match key on 26C5035r (IOHIDFamilyPrivate.cpp:404),
-         * and WindowServer binds digitizers by matching kUSBContainerID/displayUUID
-         * against NativeLegacyDisplay's IOMFBUUID. */
+        /* Native macOS 27.3 Digitizer: let IOHIDEventDriver / AppleUserHIDEventService
+         * match (do NOT set Manufacturer="Apple", which hijacks the device onto
+         * AppleMultitouchHIDService), enable DigitizerCollectionDispatch for
+         * multi-finger collections, and bind kUSBContainerID/displayUUID to
+         * NativeLegacyDisplay's IOMFBUUID. */
         char uuid[37];
         compute_display_container_uuid(uuid);
-        device->setProperty("Manufacturer", "Apple");
         device->setProperty("kUSBContainerID", uuid);
         device->setProperty("displayUUID", uuid);
         device->setProperty("DisplayIntegrated", kOSBooleanTrue);
+        device->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
     }
     device->setProperty("PrimaryUsagePage", usage_page, 32);
     device->setProperty("PrimaryUsage", usage, 32);
@@ -903,35 +904,78 @@ void pointer_submit(int down, uint16_t x, uint16_t y)
     __atomic_add_fetch(&gPointerReports, 1u, __ATOMIC_RELAXED);
 }
 
+uint8_t gPrevTouchIds[TB710FU_HID_TOUCH_MAX_CONTACTS];
+uint16_t gPrevTouchX[TB710FU_HID_TOUCH_MAX_CONTACTS];
+uint16_t gPrevTouchY[TB710FU_HID_TOUCH_MAX_CONTACTS];
+unsigned gPrevTouchCount = 0u;
+
+inline uint16_t norm_touch_coord(int32_t value, uint32_t logicalMax)
+{
+    if (value <= 0) return 0u;
+    if ((uint32_t)value >= logicalMax) return TB710FU_HID_TOUCH_NORM_MAX;
+    return (uint16_t)(((uint64_t)(uint32_t)value * TB710FU_HID_TOUCH_NORM_MAX) / logicalMax);
+}
+
 void touch_submit(const struct tb710fu_track_point *points, int count)
 {
     struct tb710fu_hid_contact contacts[TB710FU_HID_TOUCH_MAX_CONTACTS];
     uint8_t report[TB710FU_HID_TOUCH_BYTES];
+    uint8_t nextIds[TB710FU_HID_TOUCH_MAX_CONTACTS];
+    uint16_t nextX[TB710FU_HID_TOUCH_MAX_CONTACTS];
+    uint16_t nextY[TB710FU_HID_TOUCH_MAX_CONTACTS];
+    unsigned slot = 0u;
+    unsigned downCount = 0u;
     unsigned length;
-    int i;
 
     if (!gTouchReport || !gTouchVtableReady || !gTouchDevice) return;
-    for (i = 0; i < (int)TB710FU_HID_TOUCH_MAX_CONTACTS; ++i) {
-        contacts[i].id = 0u;
-        contacts[i].active = 0;
-        contacts[i].x = 0u;
-        contacts[i].y = 0u;
-    }
-    for (i = 0; i < count && i < (int)TB710FU_HID_TOUCH_MAX_CONTACTS; ++i) {
-        const int32_t x = points[i].x < 0 ? 0 : points[i].x;
-        const int32_t y = points[i].y < 0 ? 0 : points[i].y;
+    memset(contacts, 0, sizeof(contacts));
 
-        contacts[i].id = points[i].id & 0x7Fu;
-        contacts[i].active = 1;
-        contacts[i].x = (uint16_t)(x > (int32_t)TB710FU_HID_TOUCH_LOGICAL_X
-                                       ? TB710FU_HID_TOUCH_LOGICAL_X
-                                       : x);
-        contacts[i].y = (uint16_t)(y > (int32_t)TB710FU_HID_TOUCH_LOGICAL_Y
-                                       ? TB710FU_HID_TOUCH_LOGICAL_Y
-                                       : y);
+    for (int i = 0; i < count && slot < TB710FU_HID_TOUCH_MAX_CONTACTS; ++i) {
+        const uint8_t id = (uint8_t)(points[i].id & 0xFFu);
+        const uint16_t nx = norm_touch_coord(points[i].x, TB710FU_HID_TOUCH_LOGICAL_X);
+        const uint16_t ny = norm_touch_coord(points[i].y, TB710FU_HID_TOUCH_LOGICAL_Y);
+        contacts[slot].id = id;
+        contacts[slot].active = 1;
+        contacts[slot].x = nx;
+        contacts[slot].y = ny;
+        nextIds[slot] = id;
+        nextX[slot] = nx;
+        nextY[slot] = ny;
+        ++slot;
     }
-    length = tb710fu_hid_touch_report(contacts, (unsigned)(count > 0 ? count : 0), report,
-                                      sizeof(report));
+    downCount = slot;
+
+    /* Emit explicit tip-up (Tip=0, TouchValid=1) for every previously active
+     * contact ID that vanished in this frame, matching NativeHidInput.cpp. */
+    for (unsigned j = 0u; j < gPrevTouchCount && slot < TB710FU_HID_TOUCH_MAX_CONTACTS; ++j) {
+        const uint8_t prevId = gPrevTouchIds[j];
+        bool stillDown = false;
+        for (unsigned i = 0u; i < downCount; ++i) {
+            if (nextIds[i] == prevId) {
+                stillDown = true;
+                break;
+            }
+        }
+        if (!stillDown) {
+            contacts[slot].id = prevId;
+            contacts[slot].active = 0;
+            contacts[slot].x = gPrevTouchX[j];
+            contacts[slot].y = gPrevTouchY[j];
+            ++slot;
+        }
+    }
+
+    gPrevTouchCount = downCount;
+    for (unsigned j = 0u; j < downCount; ++j) {
+        gPrevTouchIds[j] = nextIds[j];
+        gPrevTouchX[j] = nextX[j];
+        gPrevTouchY[j] = nextY[j];
+    }
+
+    /* When no fingers are down and none just lifted, do not flood idle reports. */
+    if (slot == 0u && gTouchReportSent) return;
+
+    length = tb710fu_hid_touch_report(contacts, slot, report, sizeof(report));
     if (length == 0u) return;
     if (gTouchReportSent && memcmp(report, gLastTouch, length) == 0) return;
     if (submit_report(gTouchDevice, gBuf->touchVtable, gTouchReport, report, length) != kIOReturnSuccess) {
@@ -1202,19 +1246,24 @@ void touch_start(void)
         return;
     }
 
-    /* Register absolute desktop pointer (Mouse 0x01/0x02) alongside digitizer
-     * so single-finger tap/click/drag works directly in macOS WindowServer. */
-    gPointerDevice = create_hid_device("TB710FU Pointer", 0x01u, 0x02u, 0x17EFu, 0x0003u,
-                                       gBuf->pointerVtable, kHidPointer);
-    if (gPointerDevice) {
-        if (start_hid_device(gPointerDevice, "TB710FU Pointer")) {
-            gPointerReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_POINTER_BYTES,
-                                                                    kIODirectionNone);
-            memset(gLastPointer, 0, sizeof(gLastPointer));
-            gPointerReportSent = false;
-        } else {
-            gPointerDevice->release();
-            gPointerDevice = nullptr;
+    /* Optional absolute mouse pointer fallback (off by default on macOS 27.3 so
+     * native IOHIDEventDriver touchscreen does not show a mouse cursor; pass
+     * tb710fu-touch-pointer=1 to re-enable pointer emulation). */
+    int enablePointer = 0;
+    PE_parse_boot_argn("tb710fu-touch-pointer", &enablePointer, sizeof(enablePointer));
+    if (enablePointer != 0) {
+        gPointerDevice = create_hid_device("TB710FU Pointer", 0x01u, 0x02u, 0x17EFu, 0x0003u,
+                                           gBuf->pointerVtable, kHidPointer);
+        if (gPointerDevice) {
+            if (start_hid_device(gPointerDevice, "TB710FU Pointer")) {
+                gPointerReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_POINTER_BYTES,
+                                                                        kIODirectionNone);
+                memset(gLastPointer, 0, sizeof(gLastPointer));
+                gPointerReportSent = false;
+            } else {
+                gPointerDevice->release();
+                gPointerDevice = nullptr;
+            }
         }
     }
 
@@ -1222,6 +1271,7 @@ void touch_start(void)
     tb710fu_tracker_init(&gTracker, (int32_t)TB710FU_HID_TOUCH_LOGICAL_X,
                          (int32_t)TB710FU_HID_TOUCH_LOGICAL_Y);
     memset(gLastTouch, 0, sizeof(gLastTouch));
+    gPrevTouchCount = 0u;
     gTouchReportSent = false;
     /* One empty report so the system knows the digitizer is live before the
      * first finger arrives. */
