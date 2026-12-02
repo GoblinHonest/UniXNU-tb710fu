@@ -16,6 +16,8 @@ extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_ethernet_probe(void) __attribute__((weak_import));
+extern "C" void tb710fu_wifi_probe(void) __attribute__((weak_import));
+extern "C" void tb710fu_bluetooth_probe(void) __attribute__((weak_import));
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" IOService *native_aes_allocate(void);
 extern "C" void native_tb710fu_gop_display_start(void);
@@ -123,6 +125,21 @@ extern "C" void native_tb710fu_services_start(void)
      * WindowServer waits indefinitely on clocksyncd. Runs on its own worker thread. */
     if (tb710fu_ethernet_probe) {
         tb710fu_ethernet_probe();
+    }
+
+    /* WCN7850 Wi-Fi (wifi=1..5, default off): stage 1 powers the module, brings
+     * up PCIe0 link/PHY and reads 17cb:1107; stage 2 loads m3/amss through
+     * BHI/BHIe and enters MHI mission mode. Every stage fails closed, so an
+     * unset boot argument leaves the radio untouched. */
+    if (tb710fu_wifi_probe) {
+        tb710fu_wifi_probe();
+    }
+
+    /* WCN7850 Bluetooth (bt=1..4, default off): GENI HSUART on QUP2 SE6,
+     * QCA firmware download and a byte-level HCI service. bt=4 publishes the
+     * IOService only; no IOBluetoothHostController is attached. */
+    if (tb710fu_bluetooth_probe) {
+        tb710fu_bluetooth_probe();
     }
 
     if (tb710fu_input_start) {
