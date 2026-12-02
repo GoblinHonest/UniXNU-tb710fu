@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -97,14 +98,14 @@ int main(void)
 
     /* 1. All seven board rails described: everything resolves, nothing fails. */
     static const struct fake_entry full[] = {
-        {"smp4i", 0x1000}, {"ldob15", 0x1020}, {"ldoc3", 0x1040},
-        {"smp2c", 0x1060}, {"smp3c", 0x1080}, {"smp1c", 0x10a0}, {"smp6c", 0x10c0},
+        {"smpi4", 0x1000}, {"ldob15", 0x1020}, {"ldoc3", 0x1040},
+        {"smpc2", 0x1060}, {"smpc3", 0x1080}, {"smpc1", 0x10a0}, {"smpc6", 0x10c0},
     };
     size_t bytes = build_db(db, sizeof db, full, 7u);
     check(tb_wcn_resolve(db, bytes, &state) == 7u, "all seven rails resolve");
     check(state.failed_at == TB_WCN_RAIL_COUNT, "no rail reported as failed");
-    check(state.rail[0].address == 0x1000u, "smp4i address");
-    check(state.rail[6].address == 0x10c0u, "smp6c address");
+    check(state.rail[0].address == 0x1000u, "smpi4 address");
+    check(state.rail[6].address == 0x10c0u, "smpc6 address");
 
     /* 2. The encoder writes mode -> level -> enable at base+8, base, base+4. */
     unsigned n = tb_wcn_rail_writes(&state, 0u, &layout, 2u, writes, 32u);
@@ -119,7 +120,7 @@ int main(void)
         if (writes[i].value == 1u) saw_enable = 1;
     }
     check(saw_mode, "mode 7 written");
-    check(saw_level, "smp4i 300 mV written");
+    check(saw_level, "smpi4 300 mV written");
     check(saw_enable, "enable bit written");
 
     /* 3. A database missing a rail reports it and refuses to encode it. */
@@ -134,7 +135,7 @@ int main(void)
     check(tb_wcn_rail_writes(&state, 1u, &layout, 2u, writes, 32u) > 0u,
           "ldob15 (index 1) still encodes");
     /* 4. A zero base address is unresolved, never written. */
-    static const struct fake_entry zeroed[] = {{"smp4i", 0x0}};
+    static const struct fake_entry zeroed[] = {{"smpi4", 0x0}};
     bytes = build_db(db, sizeof db, zeroed, 1u);
     check(tb_wcn_resolve(db, bytes, &state) == 0u, "zero base address does not resolve");
     check(tb_wcn_rail_writes(&state, 0u, &layout, 2u, writes, 32u) == 0u,
@@ -142,9 +143,9 @@ int main(void)
 
     /* 5. A truncated database is refused, not walked past its end. */
     struct tb710fu_cdc_rpmh_resource resource = {0};
-    check(tb710fu_cdc_cmd_db_find(db, 143u, "smp4i", &resource) == TB710FU_CDC_RPMH_NO_DB,
+    check(tb710fu_cdc_cmd_db_find(db, 143u, "smpi4", &resource) == TB710FU_CDC_RPMH_NO_DB,
           "short buffer refused");
-    check(tb710fu_cdc_cmd_db_find(NULL, 4096u, "smp4i", &resource) == TB710FU_CDC_RPMH_ARGUMENT,
+    check(tb710fu_cdc_cmd_db_find(NULL, 4096u, "smpi4", &resource) == TB710FU_CDC_RPMH_ARGUMENT,
           "null database refused");
 
     /* 6. A name longer than the eight-byte cmd-db id is refused by the helper. */
@@ -193,6 +194,27 @@ def main() -> int:
     missing = [str(p) for p in SOURCES + HEADERS + [RPMH_HEADER] if not p.is_file()]
     if missing:
         print('FAIL: missing inputs: ' + ', '.join(missing))
+        return 1
+
+    # The rail resource names are a hardware fact, not a code detail: a wrong spelling resolves
+    # MISSING on the device and the module never powers up. Pin the ones the device's exported DT
+    # actually declares (qcom,resource-name in .local/adt/adt-input.dts), so a rename has to be a
+    # deliberate edit here as well. The cmd-db id is 8 bytes, NUL padded - "smp4i" vs "smpi4" is
+    # exactly the mistake this catches.
+    expected_names = ['smpi4', 'ldob15', 'ldoc3', 'smpc2', 'smpc3', 'smpc1', 'smpc6']
+    header = (PACKAGE / 'Tb710fuWcnPmu.h').read_text()
+    table = header.split('tb_wcn_rails[] = {', 1)
+    if len(table) != 2:
+        print('FAIL: could not locate tb_wcn_rails[] in Tb710fuWcnPmu.h')
+        return 1
+    body = table[1].split('};', 1)[0]
+    names = re.findall(r'\{"(\w+)",', body)
+    if names != expected_names:
+        print('FAIL: rail resource names changed')
+        print(f'  table:    {names}')
+        print(f'  expected: {expected_names}')
+        print('  These are qcom,resource-name values from the device DT; a wrong spelling is a '
+              'silent MISSING at runtime.')
         return 1
 
     compiler = find_compiler(args.cc)

@@ -12,10 +12,19 @@
  *   vddrfa1p2 = <&vreg_s1c_1p2>   1224 mV   PMIC c SMPS1
  *   vddrfa1p8 = <&vreg_s6c_1p8>   1856 mV   PMIC c SMPS6
  *
- * cmd-db names them <type><id><pmic-id>: smp4i, ldob15, ldoc3, smp2c, smp3c, smp1c, smp6c.
+ * cmd-db names them <type><pmic-id><number>: smpi4, ldob15, ldoc3, smpc2, smpc3, smpc1, smpc6.
  * The rule is the one CdcBoardPower.h already uses for the USB PHY rails (ldoi1, ldoi3,
- * ldob15, ldob5), and ldob15 is the same PMIC b LDO15 the USB path has already driven on
- * hardware, so this half of the mapping is not a guess.
+ * ldob15, ldob5) - PMIC letter before the number for every type - and ldob15 is the same PMIC b
+ * LDO15 the USB path has already driven on hardware, so that half of the mapping is not a guess.
+ *
+ * This list was first written with the SMPS entries reversed (smp4i, smp2c, ...), transcribed
+ * from the DTS *node* names smps4/smps2 under qcom,pmic-id "i"/"c". Those spellings do not exist
+ * in the device's command database: the authoritative qcom,resource-name values are in the
+ * device-exported DT (.local/adt/adt-input.dts) and are smpi4/smpc2/smpc3/smpc1/smpc6. The
+ * corrected names are also what the phandle consumers confirm (smpi4 -> vdd-wlan, smpc2 ->
+ * vdd-wlan-aon, smpc3 -> bt-vdd-aon/dig, smpc1 -> bt-vdd-rfa1, smpc6 -> bt-vdd-rfa2), matching
+ * the vdd/vddaon/vdddig/vddrfa1p2/vddrfa1p8 supplies in this node. check-tb710fu-wcn-pmu.py
+ * now pins the list so a respelling cannot pass silently.
  *
  * The RPMH transaction itself is CdcQcomRpmh.h, the same helper the CDC transport uses to
  * raise those USB rails. Nothing here re-implements an RPMH command: this file only supplies
@@ -63,14 +72,32 @@ struct tb_wcn_rail {
     uint32_t millivolts;
 };
 
+/* The SMPS resource names are <smp><pmic-id><number> - smpi4, smpc2, smpc3, smpc1, smpc6 -
+ * NOT <smp><number><pmic-id>. The board DTS names the nodes smps4/smps2/smps3/smps1/smps6 under
+ * qcom,pmic-id "i" and "c", which reads as "smp4i", but that is the DTS node name, not the
+ * cmd-db resource name: every cmd-db id puts the PMIC letter before the number (ldob15, ldoc3,
+ * ldoi1, ldob5 - the names the USB path has already driven on this board with power_flags=1f).
+ *
+ * The authoritative list is the device-exported DT (.local/adt/adt-input.dts), which carries
+ * qcom,resource-name for every rpmh-vrm-regulator. It contains smpi4/smpc1/smpc2/smpc3/smpc6
+ * and does NOT contain smp4i/smp1c/smp2c/smp3c/smp6c, so the previous spellings could only ever
+ * have resolved MISSING. The phandle consumers independently confirm the wiring: 0x3ab (smpi4)
+ * feeds vdd-wlan, 0x39d (smpc2) vdd-wlan-aon, 0x39e (smpc3) bt-vdd-aon/dig/rfaOp8, 0x39c
+ * (smpc1) bt-vdd-rfa1, 0x3a1 (smpc6) bt-vdd-rfa2/wlan-rfa1 - exactly the wcn7850-pmu supplies
+ * vdd/vddaon/vdddig/vddrfa1p2/vddrfa1p8 in the board DTS.
+ *
+ * Voltages stay the values the board DTS declares (mV; the USB path shows RPMH takes mV here -
+ * ldob5 is written as 3104 for a 3104000 uV rail). They are deliberately NOT taken from the
+ * ADT's current qcom,init-voltage, which for several of these rails floats higher than the
+ * board's declared operating point; this table sets the board's documented level. */
 static const struct tb_wcn_rail tb_wcn_rails[] = {
-    {"smp4i",  "vreg_s4i_0p3",   300},
+    {"smpi4",  "vreg_s4i_0p3",   300},
     {"ldob15", "vreg_l15b_1p8", 1800},
     {"ldoc3",  "vreg_l3c_1p2",  1200},
-    {"smp2c",  "vreg_s2c_0p5",   500},
-    {"smp3c",  "vreg_s3c_0p9",   904},
-    {"smp1c",  "vreg_s1c_1p2",  1224},
-    {"smp6c",  "vreg_s6c_1p8",  1856},
+    {"smpc2",  "vreg_s2c_0p5",   500},
+    {"smpc3",  "vreg_s3c_0p9",   904},
+    {"smpc1",  "vreg_s1c_1p2",  1224},
+    {"smpc6",  "vreg_s6c_1p8",  1856},
 };
 
 #define TB_WCN_RAIL_COUNT (sizeof(tb_wcn_rails) / sizeof(tb_wcn_rails[0]))
