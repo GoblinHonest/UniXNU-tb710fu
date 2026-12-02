@@ -151,7 +151,11 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
         (pins.perst_cfg & 0x3ffu)) {
         return TB710FU_WIFI_PCIE_ERR_PINS;
     }
-    IOSleep(5);
+    /* pcie-qcom.c qcom_pcie_perst_deassert(): "Ensure that PERST# has been asserted for at least 100 ms"
+     * before it is released (PCIE_T_PVPERL_MS). The previous sequence held PERST# for only 5 ms, which is
+     * below the PCIe CEM minimum and leaves the endpoint's PHY without a valid reset window, so the link
+     * never trains past LTSSM Detect. WLAN_EN may come up inside this window; only PERST# has the 100 ms floor. */
+    IOSleep(100);
     padWrite(pci->tlmm, TB710FU_WIFI_GPIO_WLAN_EN, pins.wlan_cfg, 1);
     IOSleep(150);
 
