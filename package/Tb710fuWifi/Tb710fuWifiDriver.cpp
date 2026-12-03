@@ -249,7 +249,7 @@ IOMemoryMap *mapPhys(uint64_t address, uint32_t bytes)
     if (!desc) {
         return nullptr;
     }
-    IOMemoryMap *map = desc->map(kIOMapAnywhere);
+    IOMemoryMap *map = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
     desc->release();
     return map;
 }
@@ -264,28 +264,62 @@ int smmuPreflight(uint32_t *bankOut)
     }
     volatile uint32_t *base = (volatile uint32_t *)map->getVirtualAddress();
     const uint32_t scr0 = base[0];
-    if (!(scr0 & 1u)) { /* translation off: the aperture passes through */
+    /* ARM SMMUv2 SCR0 bit 0 is CLIENTPD: 1 = bypass/off, 0 = translation enabled.
+     * Previously inverted as !(scr0 & 1u), which skipped SMR/S2CR setup when scr0=0x002a0406
+     * (translation ON) and caused an immediate SMMU fault / bootloop on the first BHI DMA read (v43). */
+    if (scr0 & 1u) { /* CLIENTPD=1: translation off, aperture passes through */
         map->release();
         return 0;
     }
-    uint32_t bank = 0;
-    if (!PE_parse_boot_argn("wifi-smmu-bank", &bank, sizeof bank) || !bank) {
-        map->release();
-        logText("apps-SMMU translation is on and wifi-smmu-bank is unset");
-        return -1;
-    }
     struct tb710fu_wifi_smmu_io io = { (void *)base, smmuRead, smmuWrite, smmuBarrier };
     struct tb710fu_wifi_smmu_plan plan = {};
-    const enum tb710fu_wifi_smmu_result result = tb710fu_wifi_smmu_plan(&io, TB710FU_WIFI_ENDPOINT_SID, bank, &plan);
-    if (result != TB710FU_WIFI_SMMU_OK) {
-        logText(plan.error ? plan.error : "apps-SMMU plan rejected");
-        map->release();
-        return -1;
+    uint32_t bank = 0;
+    if (PE_parse_boot_argn("wifi-smmu-bank", &bank, sizeof bank) && bank) {
+        const enum tb710fu_wifi_smmu_result result = tb710fu_wifi_smmu_plan(&io, TB710FU_WIFI_ENDPOINT_SID, bank, &plan);
+        if (result != TB710FU_WIFI_SMMU_OK) {
+            logText(plan.error ? plan.error : "apps-SMMU plan rejected");
+            map->release();
+            return -1;
+        }
+    } else {
+        /* Auto-select an unused identity-bypass context bank (scanning downward from banks-1,
+         * avoiding any bank already targeted by an active SMR/S2CR such as USB CDC's bank 62). */
+        const uint32_t idr0 = smmuRead((void *)base, 0x020u);
+        const uint32_t idr1 = smmuRead((void *)base, 0x024u);
+        const unsigned groups = idr0 & 0xffu;
+        const unsigned banks = idr1 & 0xffu;
+        bool picked = false;
+        for (unsigned cand = (banks > 1u ? banks - 1u : 0u); cand >= 1u; --cand) {
+            bool inUse = false;
+            for (unsigned g = 0; g < groups && g < 128u; ++g) {
+                const uint32_t smr = smmuRead((void *)base, 0x800u + 4u * g);
+                if (!(smr & (1u << 31))) continue;
+                const uint32_t s2cr = smmuRead((void *)base, 0xc00u + 4u * g);
+                if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) == cand) {
+                    inUse = true;
+                    break;
+                }
+            }
+            if (inUse) continue;
+            if (tb710fu_wifi_smmu_plan(&io, TB710FU_WIFI_ENDPOINT_SID, cand, &plan) == TB710FU_WIFI_SMMU_OK) {
+                bank = cand;
+                picked = true;
+                break;
+            }
+        }
+        if (!picked) {
+            logText(plan.error ? plan.error : "apps-SMMU: no free context bank");
+            map->release();
+            return -1;
+        }
     }
     if (!tb710fu_wifi_smmu_apply(&io, TB710FU_WIFI_ENDPOINT_SID, &plan)) {
+        logText("apps-SMMU bypass write did not read back");
         map->release();
         return -1;
     }
+    printf("TB710FU Wifi: apps-SMMU bypass sid=0x%04x group=%u bank=%u reuse=%u scr0=%08x\n",
+           (unsigned)TB710FU_WIFI_ENDPOINT_SID, plan.group, plan.bank, plan.reuse, scr0);
     *bankOut = bank;
     map->release();
     return 0;
