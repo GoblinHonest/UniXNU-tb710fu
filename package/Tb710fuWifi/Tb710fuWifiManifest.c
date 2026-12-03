@@ -39,7 +39,12 @@ int tb710fu_wifi_fw_check(const char *name, const uint8_t *bytes, uint64_t size,
         info->elf_class = bytes[4];
         info->elf_data = bytes[5];
         info->elf_machine = (uint32_t)bytes[18] | ((uint32_t)bytes[19] << 8);
-        if (bytes[4] != 1u || bytes[5] != 1u || info->elf_machine != 0x28u) return TB710FU_WIFI_FW_BAD_MAGIC;
+        /* Stock WCN7850 hw2.0 m3.bin (299660 B, md5 88c1590d...) ships with e_machine=0x03 (EM_386),
+         * while synthetic host tests use 0x28 (EM_ARM). Accept both ELF32 little-endian forms. */
+        if (bytes[4] != 1u || bytes[5] != 1u ||
+            (info->elf_machine != 0x28u && info->elf_machine != 0x03u)) {
+            return TB710FU_WIFI_FW_BAD_MAGIC;
+        }
         return TB710FU_WIFI_FW_OK;
     }
     if (same(name, TB710FU_WIFI_FW_BOARD_NAME)) {

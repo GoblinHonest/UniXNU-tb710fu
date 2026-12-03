@@ -487,6 +487,10 @@ int stage2(void)
     tb710fu_wifi_fw_release(&m3);
     if (phase != TB710FU_WIFI_MHI_DONE ||
         (gWifi.mhi.ee != TB710FU_WIFI_EE_AMSS && gWifi.mhi.ee != TB710FU_WIFI_EE_WFW)) {
+        printf("TB710FU Wifi: MHI diag phase=%u failed=%u ee=%u state=%u status=%08x bank=%u\n",
+               (unsigned)gWifi.mhi.phase, (unsigned)gWifi.mhi.failed_phase,
+               (unsigned)gWifi.mhi.ee, (unsigned)gWifi.mhi.state,
+               (unsigned)gWifi.mhi.last_status, (unsigned)smmuBank);
         dmaFree(&mhiDma);
         dmaFree(&sblDma);
         dmaFree(&imageDma);
