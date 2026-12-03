@@ -25,7 +25,13 @@ def resolve(name, source, check_only):
                         "--filter=blob:none", "--sparse", source["url"], str(directory)], check=True)
     revision = git(directory, "rev-parse", "HEAD")
     if revision != source["commit"]:
-        raise SystemExit(f"{name}: expected {source['commit']}, found {revision}; preserve the existing checkout and select the locked source")
+        if check_only:
+            raise SystemExit(f"{name}: expected {source['commit']}, found {revision}; preserve the existing checkout and select the locked source")
+        subprocess.run(["git", "-C", str(directory), "fetch", "--depth", "1", "origin", source["commit"]], check=True)
+        subprocess.run(["git", "-C", str(directory), "checkout", "--detach", source["commit"]], check=True)
+        revision = git(directory, "rev-parse", "HEAD")
+        if revision != source["commit"]:
+            raise SystemExit(f"{name}: expected {source['commit']}, found {revision}")
     paths = [path.lstrip("/") for path in source["paths"]]
     # Some hosts have case-folding changes in unrelated kernel headers; only
     # imported source directories participate in this component's identity.
