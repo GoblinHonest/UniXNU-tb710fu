@@ -654,11 +654,13 @@ volatile bool gAth12kActive;
 
 bool arenaInit(void)
 {
-    static const size_t kSizes[] = { 40u << 20, 32u << 20, 24u << 20 };
+    static const size_t kSizes[] = { 32u << 20, 24u << 20, 16u << 20 };
     for (size_t s = 0; s < sizeof(kSizes) / sizeof(kSizes[0]); ++s) {
         const size_t bytes = kSizes[s];
         IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+            kernel_task,
+            (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous |
+                (IOOptionBits)kIOMapWriteCombineCache,
             bytes, 0xfffffffffffff000ull);
         if (!buf) {
             continue;
@@ -667,36 +669,23 @@ bool arenaInit(void)
             buf->release();
             continue;
         }
-        uint8_t *cachedVa = static_cast<uint8_t *>(buf->getBytesNoCopy());
+        uint8_t *va = static_cast<uint8_t *>(buf->getBytesNoCopy());
         IOByteCount segLen = 0;
         const uint64_t pa = buf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
-        if (!cachedVa || !pa || segLen < bytes) {
-            buf->complete();
-            buf->release();
-            continue;
-        }
-        bzero(cachedVa, bytes);
-        cleanToPoc(cachedVa, bytes);
-        IOMemoryDescriptor *physDesc = IOMemoryDescriptor::withPhysicalAddress(pa, bytes, kIODirectionInOut);
-        IOMemoryMap *wcMap = physDesc ? physDesc->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
-        if (physDesc) {
-            physDesc->release();
-        }
-        if (!wcMap) {
+        if (!va || !pa || segLen < bytes) {
             buf->complete();
             buf->release();
             continue;
         }
         auto *blocks = static_cast<WifiArena::Block *>(IOMallocData(kArenaBlocks * sizeof(WifiArena::Block)));
         if (!blocks) {
-            wcMap->release();
             buf->complete();
             buf->release();
             return false;
         }
         gArena.buffer = buf;
-        gArena.wcMap = wcMap;
-        gArena.va = reinterpret_cast<uint8_t *>(wcMap->getVirtualAddress());
+        gArena.wcMap = nullptr;
+        gArena.va = va;
         gArena.iova = pa;
         gArena.bytes = bytes;
         gArena.blocks = blocks;
@@ -705,7 +694,13 @@ bool arenaInit(void)
         gArena.used = 4096u;
         gArena.peak = 4096u;
         gArena.failures = 0;
-        printf("TB710FU Wifi: DMA arena %u MiB pa=%llx va=%p (Normal-NC)\n",
+        /* Zero page 0 (iMSI sink) and flush caches cleanly. */
+        volatile uint64_t *z0 = reinterpret_cast<volatile uint64_t *>(va);
+        for (size_t k = 0; k < 4096u / 8u; ++k) {
+            z0[k] = 0;
+        }
+        cleanToPoc(va, bytes);
+        printf("TB710FU Wifi: DMA arena %u MiB pa=%llx va=%p\n",
                (unsigned)(bytes >> 20), (unsigned long long)pa, (void *)gArena.va);
         return true;
     }
@@ -894,9 +889,13 @@ uint64_t pDmaMap(void *p, size_t, int)
     }
     return gArena.iova + (uint64_t)((uint8_t *)p - gArena.va);
 }
-void pDmaSync(uint64_t, size_t, int)
+void pDmaSync(uint64_t bus, size_t n, int)
 {
-    __asm__ volatile("dsb sy" ::: "memory");
+    if (gArena.va && n && bus >= gArena.iova && bus + n <= gArena.iova + gArena.bytes) {
+        cleanToPoc(gArena.va + (bus - gArena.iova), n);
+    } else {
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
 }
 
 struct FwCacheSlot {
@@ -1086,28 +1085,33 @@ void onRx(const uint8_t *eth, size_t len)
 
 int stageAth12k(uint32_t mode)
 {
-    printf("TB710FU Wifi: stageAth12k step smmu\n");
-    IOSleep(15);
+    /* Wait 6 s so USB CDC (COM5) is always enumerated and streaming live logs before
+     * Ath12kWifi touches SMMU/DBI/BAR0. */
+    printf("TB710FU Wifi: stageAth12k waiting 6s for CDC console\n");
+    IOSleep(6000);
+    printf("TB710FU Wifi: stageAth12k step smmu (bar=%p cfg=%p dbi=%p)\n",
+           (void *)gWifi.pci.bar, (void *)gWifi.pci.cfg, (void *)gWifi.pci.dbi);
+    IOSleep(50);
     uint32_t smmuBank = 0;
     if (smmuPreflight(&smmuBank)) {
         return WIFI_ERR_SMMU;
     }
     native_tb710fu_wifi_stats[11] = (int32_t)smmuBank;
     printf("TB710FU Wifi: stageAth12k step arena\n");
-    IOSleep(15);
+    IOSleep(50);
     if (!arenaInit()) {
         logText("DMA arena allocation failed");
         return WIFI_ERR_DMA;
     }
     printf("TB710FU Wifi: stageAth12k step caps\n");
-    IOSleep(15);
+    IOSleep(50);
     if (!findPciCaps()) {
         logText("PCIe/MSI capabilities not found");
         return WIFI_ERR_MHI;
     }
     printf("TB710FU Wifi: stageAth12k step imsi pcieCap=0x%x msiCap=0x%x bar=%p size=0x%x\n",
            gPcieCap, gMsiCap, (void *)gWifi.pci.bar, (unsigned)gWifi.pci.bar0_size);
-    IOSleep(15);
+    IOSleep(50);
     /* Configure DesignWare iMSI receiver on PCIe0 root port to capture endpoint MSI writes to page 0. */
     if (gWifi.pci.dbi) {
         gWifi.pci.dbi[kDbiMsiAddrLo >> 2] = (uint32_t)gArena.iova;
@@ -1117,7 +1121,7 @@ int stageAth12k(uint32_t mode)
         __asm__ volatile("dsb sy" ::: "memory");
     }
     printf("TB710FU Wifi: stageAth12k step nw_wifi_start\n");
-    IOSleep(15);
+    IOSleep(50);
 
     static const struct lx_platform plat = {
         pNow, pSleep, pPoll, pLog, pHalt, hAlloc, hFree,
