@@ -209,15 +209,22 @@ void dmaFree(DmaBlock *block)
     *block = DmaBlock{};
 }
 
-/* ---- MHI register access through the BAR window ---- */
+/* ---- MHI register access directly through BAR0 ----
+ * On WCN7850 (ath12k), MHI MMIO lives directly in BAR0 (either at offset 0x0 or 0x100),
+ * not through the 0x80000 window. Auto-select 0x0 vs 0x100 from MHI_REGLEN in stage2(). */
+uint32_t gMhiBarBase = 0u;
+
 uint32_t mhiBarRead(void *ctx, uint32_t reg)
 {
-    return chipRead((volatile uint32_t *)ctx, kMhiBarOffset + reg);
+    volatile uint32_t *bar = (volatile uint32_t *)ctx;
+    return bar[(gMhiBarBase + reg) >> 2];
 }
 
 void mhiBarWrite(void *ctx, uint32_t reg, uint32_t value)
 {
-    chipWrite((volatile uint32_t *)ctx, kMhiBarOffset + reg, value);
+    volatile uint32_t *bar = (volatile uint32_t *)ctx;
+    bar[(gMhiBarBase + reg) >> 2] = value;
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 /* ---- apps-SMMU preflight ---- */
@@ -437,8 +444,25 @@ int stage2(void)
     }
     cleanToPoc(tableDma.va, entries * (uint32_t)sizeof(Tb710fuWifiBhieEntry));
 
+    volatile uint32_t *mhiBar = gWifi.pci.bar;
+    const uint32_t len0 = mhiBar[0x00u >> 2], bhi0 = mhiBar[0x28u >> 2], bhie0 = mhiBar[0x2cu >> 2];
+    const uint32_t len1 = mhiBar[0x100u >> 2], bhi1 = mhiBar[0x128u >> 2], bhie1 = mhiBar[0x12cu >> 2];
+    const uint32_t len2 = mhiBar[0x1000u >> 2], bhi2 = mhiBar[0x1028u >> 2], bhie2 = mhiBar[0x102cu >> 2];
+    printf("TB710FU Wifi: MHI bar probe @0=(%08x,%08x,%08x) @100=(%08x,%08x,%08x) @1000=(%08x,%08x,%08x)\n",
+           len0, bhi0, bhie0, len1, bhi1, bhie1, len2, bhi2, bhie2);
+    if (len0 >= 0x100u && len0 <= 0x100000u && bhi0 >= 0x100u && bhie0 >= 0x100u) {
+        gMhiBarBase = 0x0u;
+    } else if (len1 >= 0x100u && len1 <= 0x100000u && bhi1 >= 0x100u && bhie1 >= 0x100u) {
+        gMhiBarBase = 0x100u;
+    } else if (len2 >= 0x100u && len2 <= 0x100000u && bhi2 >= 0x100u && bhie2 >= 0x100u) {
+        gMhiBarBase = 0x1000u;
+    } else {
+        gMhiBarBase = 0x0u;
+    }
     Tb710fuWifiMhiIo io = { (void *)gWifi.pci.bar, mhiBarRead, mhiBarWrite };
     if (tb710fu_wifi_mhi_open(&gWifi.mhi, &io)) {
+        printf("TB710FU Wifi: MHI open failed base=0x%x reglen=%08x bhi=%08x bhie=%08x\n",
+               gMhiBarBase, gWifi.mhi.reglen, gWifi.mhi.bhi, gWifi.mhi.bhie);
         native_tb710fu_wifi_stats[5] = (int32_t)(gWifi.mhi.phase | gWifi.mhi.error << 8);
         dmaFree(&mhiDma);
         dmaFree(&sblDma);
