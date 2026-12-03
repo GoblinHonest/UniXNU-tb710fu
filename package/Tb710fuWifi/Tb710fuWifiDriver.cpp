@@ -33,6 +33,7 @@
 #include "Tb710fuWifiPcie.h"
 #include "Tb710fuWifiRegs.h"
 #include "nw_abi.h"
+#include "nw_control_endpoint.h"
 
 extern "C" void tb710fu_wifi_net_start(void);
 extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6]);
@@ -1217,6 +1218,9 @@ bool setupSmmuArena32(uint32_t *bankOut)
     return true;
 }
 
+int noopControlSend(void *, uint64_t, const void *, size_t) { return NW_CONTROL_SEND_CLOSED; }
+void noopControlWake(void *) {}
+
 int stageAth12k(uint32_t mode)
 {
     /* Wait 6 s so USB CDC (COM5) is always enumerated and streaming live logs before
@@ -1280,6 +1284,10 @@ int stageAth12k(uint32_t mode)
     nw_wifi_set_platform(&plat);
     nw_wifi_set_events(&events);
     nw_wifi_irq_mode(0);
+    /* cfg80211 binds its nl80211 dispatch during nw_wifi_start and requires a control transport
+     * to be registered first (otherwise nw_mainline_init returns -EBUSY/-16). */
+    static const struct nw_control_transport ctrlTransport = { nullptr, noopControlSend, noopControlWake };
+    (void)nw_wifi_control_transport_set(&ctrlTransport);
 
     logText("stage 3: starting Ath12kWifi (MHI + QRTR/QMI + HTC/WMI + mac80211)");
     const int rc = nw_wifi_start(&plat, &board);
