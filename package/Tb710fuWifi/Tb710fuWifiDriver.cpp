@@ -1218,8 +1218,58 @@ bool setupSmmuArena32(uint32_t *bankOut)
     return true;
 }
 
-int noopControlSend(void *, uint64_t, const void *, size_t) { return NW_CONTROL_SEND_CLOSED; }
-void noopControlWake(void *) {}
+uint64_t gCtrlSession = 0;
+uint64_t gCtrlGen = 0;
+uint32_t gCtrlSeq = 1;
+bool gCtrlScanQueued = false;
+
+int ctrlCopyReader(void *ctx, void *dst, size_t len)
+{
+    memcpy(dst, ctx, len);
+    return 0;
+}
+
+int sendCtrlRequest(unsigned op)
+{
+    if (!gCtrlSession) return NW_CONTROL_NOT_READY;
+    uint8_t buf[NW_CONTROL_HEADER_SIZE + 32];
+    struct nw_control_builder b = {};
+    const uint32_t seq = __atomic_fetch_add(&gCtrlSeq, 1u, __ATOMIC_RELAXED);
+    const uint64_t gen = (op == NW_CONTROL_INFO) ? 0ull : __atomic_load_n(&gCtrlGen, __ATOMIC_ACQUIRE);
+    if (nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST, op, seq, gCtrlSession, gen, 0)) {
+        return NW_CONTROL_INVALID;
+    }
+    return nw_wifi_control_receive(gCtrlSession, b.length, ctrlCopyReader, b.bytes);
+}
+
+int ctrlSend(void *, uint64_t session, const void *bytes, size_t length)
+{
+    if (!session || session != gCtrlSession) return NW_CONTROL_SEND_CLOSED;
+    struct nw_control_view view = {};
+    if (nw_control_decode(bytes, length, &view) == 0) {
+        if (view.header.generation) {
+            __atomic_store_n(&gCtrlGen, view.header.generation, __ATOMIC_RELEASE);
+        }
+        if (view.header.kind == NW_CONTROL_REPLY && view.header.operation == NW_CONTROL_INFO) {
+            printf("TB710FU Wifi: ctrl INFO reply status=%d gen=%llu\n",
+                   (int)view.header.status, (unsigned long long)view.header.generation);
+            if (view.header.status == NW_CONTROL_OK && !gCtrlScanQueued) {
+                gCtrlScanQueued = true;
+                const int src = sendCtrlRequest(NW_CONTROL_SCAN);
+                printf("TB710FU Wifi: ctrl SCAN queued rc=%d\n", src);
+            }
+        } else if (view.header.kind == NW_CONTROL_REPLY && view.header.operation == NW_CONTROL_SCAN) {
+            printf("TB710FU Wifi: ctrl SCAN reply status=%d\n", (int)view.header.status);
+        } else if (view.header.kind == NW_CONTROL_EVENT &&
+                   (view.header.operation == NW_CONTROL_SCAN_STARTED ||
+                    view.header.operation == NW_CONTROL_SCAN_DONE)) {
+            printf("TB710FU Wifi: ctrl event op=0x%x status=%d\n",
+                   (unsigned)view.header.operation, (int)view.header.status);
+        }
+    }
+    return NW_CONTROL_SEND_OK;
+}
+void ctrlWake(void *) {}
 
 int stageAth12k(uint32_t mode)
 {
@@ -1286,7 +1336,7 @@ int stageAth12k(uint32_t mode)
     nw_wifi_irq_mode(0);
     /* cfg80211 binds its nl80211 dispatch during nw_wifi_start and requires a control transport
      * to be registered first (otherwise nw_mainline_init returns -EBUSY/-16). */
-    static const struct nw_control_transport ctrlTransport = { nullptr, noopControlSend, noopControlWake };
+    static const struct nw_control_transport ctrlTransport = { nullptr, ctrlSend, ctrlWake };
     (void)nw_wifi_control_transport_set(&ctrlTransport);
 
     logText("stage 3: starting Ath12kWifi (MHI + QRTR/QMI + HTC/WMI + mac80211)");
@@ -1315,8 +1365,10 @@ int stageAth12k(uint32_t mode)
                 tb710fu_wifi_net_start_mac(st.mac);
                 native_tb710fu_wifi_stats[0] = 5;
             }
-            const int scanRc = nw_wifi_scan(nullptr, 0);
-            printf("TB710FU Wifi: initial scan queued rc=%d\n", scanRc);
+            const int arc = nw_wifi_control_attach(&gCtrlSession);
+            const int irc = (arc == NW_CONTROL_OK) ? sendCtrlRequest(NW_CONTROL_INFO) : arc;
+            printf("TB710FU Wifi: ctrl attach rc=%d sess=%llu info rc=%d\n",
+                   arc, (unsigned long long)gCtrlSession, irc);
         }
         const uint64_t now = pNow();
         if (now >= nextReport) {
@@ -1400,8 +1452,9 @@ extern "C" void tb710fu_wifi_cdc_command(const char *arg)
         return;
     }
     if (strcmp(arg, "scan") == 0) {
-        const int rc = nw_wifi_scan(nullptr, 0);
-        printf("TB710FU Wifi: scan queued rc=%d\n", rc);
+        const int rc = gCtrlSession ? sendCtrlRequest(NW_CONTROL_SCAN) : nw_wifi_scan(nullptr, 0);
+        printf("TB710FU Wifi: scan queued rc=%d (sess=%llu gen=%llu)\n",
+               rc, (unsigned long long)gCtrlSession, (unsigned long long)__atomic_load_n(&gCtrlGen, __ATOMIC_ACQUIRE));
         return;
     }
     if (strcmp(arg, "off") == 0 || strcmp(arg, "disconnect") == 0) {

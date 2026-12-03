@@ -168,7 +168,10 @@ int tb_bt_geni_config(TbBtGeni *geni)
     config_packing(geni);
 
     wr(g, TB_UART_LOOPBACK_CFG, 0u);
-    wr(g, TB_UART_IO_MACRO_CTRL, rd(g, TB_UART_IO_MACRO_CTRL) & ~0xffffu);
+    /* SM8650 QUP2 SE6 IO macro mux (matches qcom_geni_serial & SM8650 caihong PadBluetooth.cpp:355):
+     * 0x431c routes CTS/RTS/TX/RX to the 4 physical UART pins. Zeroing 0x240 disconnects RX/TX
+     * inside the SE and causes continuous RX break (s_irq=0x00000c00). */
+    wr(g, TB_UART_IO_MACRO_CTRL, 0x431cu);
     wr(g, TB_UART_RX_STALE_CNT, TB_UART_RX_STALE);
     wr(g, TB_UART_TX_WORD_LEN, TB_UART_WORD_LEN);
     wr(g, TB_UART_RX_WORD_LEN, TB_UART_WORD_LEN);
@@ -203,9 +206,8 @@ int tb_bt_geni_start_rx(TbBtGeni *geni)
 {
     if (!geni || !geni->ops) return TB_BT_GENI_ARGUMENT;
     if (geni->rx_open) tb_bt_geni_stop_rx(geni);
-    /* geni_se_setup_s_cmd(se, UART_START_READ, 0): opcode in bits 31:27, param 0 (the FIFO path passes no
-     * RFR_OPEN; hardware drives RTS from the RFR watermark instead). */
-    wr(geni, TB_GENI_S_CMD0, TB_UART_START_READ << TB_M_OPCODE_SHIFT);
+    /* geni_se_setup_s_cmd(se, UART_START_READ, RFR_OPEN): matches SM8650 caihong PadBluetooth.cpp:374. */
+    wr(geni, TB_GENI_S_CMD0, (TB_UART_START_READ << TB_M_OPCODE_SHIFT) | TB_S_PARAM_RFR_OPEN);
     settle(geni);
     if (wait_mask(geni, TB_GENI_STATUS, TB_S_GENI_CMD_ACTIVE, TB_S_GENI_CMD_ACTIVE,
                   now_ns(geni) + TB_BT_RX_START_TIMEOUT_NS)) {

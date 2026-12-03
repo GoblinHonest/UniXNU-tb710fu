@@ -33,12 +33,9 @@ static void set_io(const TbBtPowerIo *io, uint32_t pin, bool high)
 void tb_bt_power_configure_pins(const TbBtPowerIo *io)
 {
     if (!io || !io->write) return;
-    /* WLAN_EN: output, low first for the same glitch reason as BT_EN below. The module's power-up
-     * needs both enable lines muxed by this driver: they are one pair on the PMU node, and driving
-     * only BT_EN leaves the ROM silent with the RX line floating at 0xff. */
-    io->write(io->ctx, TB_BT_TLMM_IO(TB_BT_WLAN_EN_GPIO), 0u);
-    io->write(io->ctx, TB_BT_TLMM_CTL(TB_BT_WLAN_EN_GPIO),
-              tb_bt_power_pin_ctl(TB_BT_GPIO_FUNC, TB_BT_WLAN_EN_DRIVE, TB_BT_WLAN_EN_BIAS, true));
+    /* Do NOT drive WLAN_EN low here: Wi-Fi shares WCN7850 and may already have an active PCIe
+     * link (driving WLAN_EN low hard-resets WCN7850 and drops PCIe config space with err=-6).
+     * Only configure BT_EN, SW_CTRL, and the 4 QUP2 SE6 UART pins. */
     /* BT_EN: output, low until tb_bt_power_on drives it. OE on with a low output first keeps the line
      * from glitching high when the pad is switched from input to output. */
     io->write(io->ctx, TB_BT_TLMM_IO(TB_BT_BT_EN_GPIO), 0u);
@@ -99,10 +96,8 @@ int tb_bt_power_off(const TbBtPowerIo *io, const TbBtRailOps *rails)
 {
     if (!io) return -1;
     if (io->write) set_io(io, TB_BT_BT_EN_GPIO, false);
-    /* Drop WLAN_EN after BT_EN, mirroring the order power-on raised them, so the module is not
-     * left holding one enable line high while its rails fall. */
-    if (io->write) set_io(io, TB_BT_WLAN_EN_GPIO, false);
+    /* Leave WLAN_EN and shared PMIC rails untouched so Wi-Fi stays up if BT fails or stops. */
     if (io->delay_ms) io->delay_ms(io->ctx, 50u);
-    if (rails && rails->set_power) rails->set_power(rails->ctx, false);
+    (void)rails;
     return 0;
 }
