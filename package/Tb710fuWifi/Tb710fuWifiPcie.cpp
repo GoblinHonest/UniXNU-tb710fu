@@ -13,6 +13,10 @@
 #include <libkern/OSByteOrder.h>
 #include <string.h>
 
+/* Observation only: each step is printed before it runs, so a bus stall on an unclocked block names itself as the
+ * last console line (v34 froze after 'worker started' with no further Wifi output). */
+#define WIFI_STEP(s) IOLog("TB710FU Wifi: pcie step %s\n", (s))
+
 namespace {
 
 constexpr uint32_t kGccSize = 0x1f4200;
@@ -145,6 +149,7 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
 
     /* WLAN_EN stays low while the PMIC rails settle; PERST# is held asserted across the whole power-up (the 100 ms
      * minimum is covered by the 150 ms below). */
+    WIFI_STEP("pins");
     struct tb710fu_wifi_pin_plan pins;
     tb710fu_wifi_pin_plan(&pins);
     padWrite(pci->tlmm, TB710FU_WIFI_GPIO_PERST, pins.perst_cfg, 0);
@@ -169,6 +174,7 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
      * which sets GDSC_RETAIN_FF_ENABLE (BIT(11)) in the GDSCR itself (not in CFG_GDSCR). Only then is
      * GDSC_POWER_UP_COMPLETE (BIT(16) of CFG_GDSCR at +4) meaningful. Setting the retention bit is what
      * the previous sequence skipped. */
+    WIFI_STEP("gdsc");
     struct tb710fu_wifi_gcc_plan gcc;
     tb710fu_wifi_gcc_plan(&gcc);
     regWrite(pci->gcc, TB710FU_WIFI_GCC_COLLAPSE,
@@ -191,6 +197,7 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
 
     /* AUX clock source: TCXO/1 (cmd_rcgr 0x6b074, mnd_width 16), so the +4 MND word is zero; rchng: GPLL0_EVEN/3 = 100
      * MHz (0x6b058, M=6 N=5). Writing 1 into the CFG word starts the branch and the bit self-clears. */
+    WIFI_STEP("clocks");
     regWrite(pci->gcc, TB710FU_WIFI_GCC_RCG_AUX + 4, 0);
     regWrite(pci->gcc, TB710FU_WIFI_GCC_RCG_AUX, regRead(pci->gcc, TB710FU_WIFI_GCC_RCG_AUX) | 1u);
     regWrite(pci->gcc, TB710FU_WIFI_GCC_RCG_RCHNG + 4, (6u << 8) | 5u);
@@ -258,6 +265,7 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
 
     /* PHY: qmp_pcie_power_on order (power down, serdes, both lanes' tx/rx, pcs, pcs_misc, pipe mux to the PHY, out of
      * sw reset, start, poll PHYSTATUS). Tables are the v5 configuration reused below in Tb710fuWifiPcieTables.h. */
+    WIFI_STEP("phy");
     pci->phyMap = mapPhysical(TB710FU_WIFI_PCIE_PHY_BASE, kPhySize);
     if (!pci->phyMap) {
         return TB710FU_WIFI_PCIE_ERR_PHY;
@@ -296,6 +304,7 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
 
     /* qcom_pcie_config_sid_1_9_0: 256-entry requester-ID hash (BDF << 16 | stream offset << 8 | next), CRC-8 poly 7
      * over the requester's two bytes high-first. iommu-map: bus 1 requester 0x100 -> SID 0x1401. */
+    WIFI_STEP("sid");
     for (unsigned i = 0; i < 256; ++i) {
         regWrite(pci->parf, TB710FU_WIFI_PARF_BDF_TO_SID + 4 * i, 0);
     }
@@ -307,6 +316,7 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
     ioBarrier();
 
     /* Root port DBI: primary 0, secondary 1, subordinate 1; memory decode and bus master on. */
+    WIFI_STEP("dbi");
     regWrite(pci->dbi, TB710FU_WIFI_PCI_BUS_NUMBERS, 0x00010100u);
     regWrite(pci->dbi, TB710FU_WIFI_PCI_COMMAND,
              regRead(pci->dbi, TB710FU_WIFI_PCI_COMMAND) | TB710FU_WIFI_PCI_COMMAND_MEM_EN |
@@ -314,6 +324,7 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
     ioBarrier();
 
     /* qcom_ep_reset_deassert: PERST# high, 1 ms, then LTSSM enable; wait for L0 (port_debug0 5:0 = 0x11, debug1 bit4). */
+    WIFI_STEP("perst-release");
     padWrite(pci->tlmm, TB710FU_WIFI_GPIO_PERST, pins.perst_cfg, 1);
     IODelay(1000);
     regWrite(pci->parf, TB710FU_WIFI_PARF_LTSSM,

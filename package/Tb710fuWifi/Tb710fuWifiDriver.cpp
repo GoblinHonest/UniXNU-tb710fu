@@ -77,6 +77,9 @@ void logText(const char *text)
         return;
     }
     strlcpy(native_tb710fu_wifi_text, text, sizeof(native_tb710fu_wifi_text));
+    /* Mirror to the console: v34 showed only "worker started" and nothing else, because success text was kept in
+     * native_tb710fu_wifi_text alone and could not be told apart from a stall inside stage1. */
+    printf("TB710FU Wifi: %s\n", text);
 }
 
 /* ---- chip register window (ath12k_pci_select_window): 0x310c takes 0x40000000 | offset[24:19]; the register then
@@ -286,6 +289,7 @@ int smmuPreflight(uint32_t *bankOut)
 int stage1(void)
 {
     const uint64_t start = mach_absolute_time();
+    printf("TB710FU Wifi: stage1 step %s\n", "pcie-power");
     int rc = tb710fu_wifi_pcie_power(&gWifi.pci);
     if (rc) {
         return WIFI_ERR_STAGE1 + rc;
@@ -293,16 +297,19 @@ int stage1(void)
     native_tb710fu_wifi_stats[2] = (int32_t)gWifi.pci.ltssm;
     native_tb710fu_wifi_stats[13] = (int32_t)gWifi.pci.port_debug0;
     native_tb710fu_wifi_stats[14] = (int32_t)gWifi.pci.port_debug1;
+    printf("TB710FU Wifi: stage1 step %s\n", "config-window");
     rc = tb710fu_wifi_pcie_config_window(&gWifi.pci);
     if (rc) {
         return WIFI_ERR_STAGE1 + rc;
     }
     native_tb710fu_wifi_stats[3] = (int32_t)gWifi.pci.endpoint_id;
+    printf("TB710FU Wifi: stage1 step %s\n", "claim-bar");
     rc = tb710fu_wifi_pcie_claim_bar(&gWifi.pci);
     if (rc) {
         return WIFI_ERR_STAGE1 + rc;
     }
     native_tb710fu_wifi_stats[4] = (int32_t)gWifi.pci.bar0_size;
+    printf("TB710FU Wifi: stage1 step %s\n", "map-bar");
     rc = tb710fu_wifi_pcie_map_bar(&gWifi.pci);
     if (rc) {
         return WIFI_ERR_STAGE1 + rc;
@@ -310,6 +317,7 @@ int stage1(void)
     if (!gWifi.pci.bar) {
         return WIFI_ERR_STAGE1;
     }
+    printf("TB710FU Wifi: stage1 step %s\n", "chip-power-up");
     chipPowerUp(gWifi.pci.bar);
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
