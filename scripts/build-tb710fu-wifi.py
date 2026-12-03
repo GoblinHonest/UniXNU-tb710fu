@@ -11,7 +11,10 @@ import hashlib
 import importlib.util
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -136,6 +139,127 @@ def invalidate_link(digest):
     return True
 
 
+def build_ath12k(module, out_dir, target):
+    """Compile the vendored Ath12kWifi module into symbol-namespaced kernel objects."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw = out_dir / 'raw'
+    raw.mkdir(exist_ok=True)
+    deps_link = module / 'deps'
+    deps_cache = ROOT / '.cache/sources/ath12k-deps'
+    if not deps_link.exists() and not deps_link.is_symlink():
+        deps_cache.mkdir(parents=True, exist_ok=True)
+        deps_link.symlink_to(deps_cache)
+    subprocess.run(['bash', str(module / 'tools/fetch-sources.sh')], check=True)
+    subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True)
+
+    clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
+    resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_output=True, text=True).stdout.strip() + '/include'
+    flags = [
+        '-target', TARGET, '-mkernel', '-O2', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common',
+        '-fno-strict-aliasing', '-fwrapv', '-fno-stack-protector', '-Wno-incompatible-pointer-types',
+        '-Wno-error', '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer',
+        '-std=gnu11', '-w',
+        '-DCONFIG_ATH12K_DEBUG', '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
+        '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""',
+        '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
+        '-I', str(module / 'shim/include'), '-I', str(module / 'include'),
+        '-I', str(module / 'out/pinned'), '-I', str(module / 'src'), '-I', str(module / 'out'),
+    ]
+    trees = {
+        'ath12k': ['-I', str(module / 'out/ath12k-src'), '-I', str(module / 'out/ath12k-src/wifi7')],
+        'mhi': ['-I', str(module / 'out/mhi-src')],
+        'qmi': ['-I', str(module / 'out/os-src')],
+        'mac80211': ['-I', str(module / 'out/mac80211')],
+        'cfg80211': ['-I', str(module / 'out/cfg80211')],
+        'generated': ['-I', str(module / 'out/cfg80211')],
+        'crypto': ['-I', str(module / 'shim/crypto'), '-I', str(module / 'out/crypto')],
+    }
+
+    jobs = []
+    for line in (module / 'tools/sources.txt').read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        tree, _, name = line.partition(':') if ':' in line else ('', '', line)
+        if tree == 'ath12k':
+            src = module / 'out/ath12k-src' / name
+        elif tree == 'mhi':
+            src = module / 'out/mhi-src' / name
+        elif tree == 'qmi':
+            src = module / 'out/os-src' / name
+        elif tree in ('mac80211', 'cfg80211', 'crypto'):
+            src = module / 'out' / tree / name
+        elif tree == 'generated':
+            src = module / 'out' / name
+        else:
+            src = module / name
+        obj = out_dir / (('w7_' if '/wifi7/' in str(src) else tree + '_' if tree else '') + src.stem + '.o')
+        extra = trees.get(tree, trees['ath12k'] if name.startswith('src/') else [])
+        if name.startswith('src/nw_cfg80211_'):
+            extra = trees['cfg80211']
+        if name == 'src/nw_fils.c':
+            extra = trees['mac80211']
+        if name == 'src/nw_crypto_mac80211.c':
+            extra = trees['crypto'] + trees['mac80211']
+        if tree == 'crypto' and name == 'aes-siv.c':
+            extra = [*extra, '-Daes_siv_encrypt=nw_aes_siv_encrypt', '-Daes_siv_decrypt=nw_aes_siv_decrypt']
+        jobs.append((src, obj, extra))
+
+    def compile_one(job):
+        src, obj, extra = job
+        raw_obj = raw / obj.name
+        dependencies = raw_obj.with_suffix('.d')
+        identity = raw_obj.with_suffix('.inputs.json')
+        command = [clang, '-c', *extra, *flags, '-MD', '-MF', str(dependencies), str(src), '-o', str(raw_obj)]
+        if raw_obj.exists() and identity.exists():
+            record = json.loads(identity.read_text())
+            if (record.get('schema') == 1 and record.get('command') == command and
+                    record.get('object_sha256') == sha(raw_obj) and all(
+                        Path(p).is_file() and sha(Path(p)) == digest
+                        for p, digest in record.get('dependencies', {}).items())):
+                return raw_obj
+        res = subprocess.run(command, capture_output=True, text=True)
+        if res.returncode:
+            raise SystemExit(f'Ath12kWifi compile failed: {src}\n{res.stderr[-6000:]}')
+        header_paths = shlex.split(dependencies.read_text().replace('\\\n', '').partition(':')[2])
+        identity.write_text(json.dumps({
+            'schema': 1, 'command': command, 'object_sha256': sha(raw_obj),
+            'dependencies': {str(Path(p).absolute()): sha(Path(p)) for p in header_paths},
+        }, sort_keys=True) + '\n')
+        return raw_obj
+
+    with ThreadPoolExecutor(8) as pool:
+        raw_objects = list(pool.map(compile_one, jobs))
+
+    keep = {
+        '_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_nw_wifi_set_events',
+        '_nw_wifi_scan', '_nw_wifi_bss_count', '_nw_wifi_bss_get', '_nw_wifi_connect', '_nw_wifi_disconnect',
+        '_nw_wifi_tx', '_nw_wifi_status_get', '_nw_wifi_where', '_nw_wifi_power',
+        '_nw_wifi_tx_packet', '_nw_wifi_link_state', '_nw_wifi_tx_reasons', '_nw_wifi_buffer_stats_get',
+        '_nw_wifi_buffer_pool_configure', '_nw_wifi_buffer_pool_trim',
+        '_nw_wifi_irq_mode', '_nw_wifi_irq_pending', '_nw_wifi_wait_ms', '_nw_wifi_poll',
+        '_nw_wifi_control_transport_set', '_nw_wifi_control_attach', '_nw_wifi_control_detach',
+        '_nw_wifi_control_receive', '_nw_wifi_control_writable', '_nw_wifi_control_stats_get',
+        '_nw_wifi_set_platform',
+    }
+    objs = [o for _, o, _ in jobs]
+    names = set()
+    llvm = Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'
+    for o in raw_objects:
+        res = subprocess.run([str(llvm / 'llvm-nm'), '-g', '--defined-only', str(o)], check=True, capture_output=True, text=True)
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[2] not in keep:
+                names.add(parts[2])
+    mapping = out_dir / 'rename.txt'
+    mapping.write_text(''.join(f'{n} _nwk{n}\n' for n in sorted(names)))
+    for o in objs:
+        shutil.copyfile(raw / o.name, o)
+        subprocess.run([str(llvm / 'llvm-objcopy'), f'--redefine-syms={mapping}', str(o)], check=True)
+        target.check_object(o.read_bytes(), o.name)
+    return objs
+
+
 def main():
     device = Path(os.environ['UNIXNU_DEVICE']).resolve()
     tree = Path.cwd().resolve()
@@ -166,7 +290,8 @@ def main():
     includes = [PACKAGE, OUT,
                 # Tb710fuWcnPmu.c reuses CdcQcomRpmh.h, the RPMH transaction helper the USB
                 # CDC transport already drives its own rails with on this board.
-                DEVICE / 'package/Tb710fuUsbCdc']
+                DEVICE / 'package/Tb710fuUsbCdc',
+                DEVICE / 'drivers/Ath12kWifi/include']
 
     for source in C_SOURCES + BSD_SOURCES:
         output = OUT / (source.stem + '.o')
@@ -198,6 +323,9 @@ def main():
                              f'RECORD: {cpp_record["arguments"]}\n{result.stdout[-6000:]}')
         target.check_object(output.read_bytes(), source.name)
         objects.append(output)
+
+    ath12k_objs = build_ath12k(DEVICE / 'drivers/Ath12kWifi', OUT / 'ath12k', target)
+    objects.extend(ath12k_objs)
 
     subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *map(str, objects)], check=True)
     digest = sha(archive)

@@ -72,6 +72,8 @@ extern void tb710fu_a750_report(void)
     __attribute__((weak_import));
 extern void tb710fu_backlight_report(void)
     __attribute__((weak_import));
+extern void tb710fu_wifi_cdc_command(const char *arg)
+    __attribute__((weak_import));
 /* ShengUfs's read-only survey of the display's SMMU bank (boot-arg sheng-dpu=2) fills
  * native_ufs_dpu_smmu[] with exactly the values NativeLegacyDisplay::startDirect() gates on:
  * [4] is the stream-match match for 0x1c00 (group | bank << 16, all ones when nothing matched),
@@ -706,7 +708,7 @@ static unsigned cdc_verb(const char *verb)
     static const char *const names[] = {
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
-        "bl", "input"
+        "bl", "input", "wifi"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -970,6 +972,12 @@ static void cdc_exec_pending_cmd(void)
         cdc_log("TB710FU CDC: cmd=input\n");
         if (tb710fu_input_report) tb710fu_input_report();
         else cdc_log("TB710FU SHELL: input unavailable\n");
+        return;
+    } else if (cmd == 16u) {
+        const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
+        cdc_log("TB710FU CDC: cmd=wifi\n");
+        if (tb710fu_wifi_cdc_command) tb710fu_wifi_cdc_command(arg);
+        else cdc_log("TB710FU SHELL: wifi unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;

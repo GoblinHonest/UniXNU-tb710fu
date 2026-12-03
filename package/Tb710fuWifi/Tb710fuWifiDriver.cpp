@@ -14,10 +14,12 @@
  * power-up recipe is WifiProbe.cpp's chipPowerUp (ath12k_pci_power_up). */
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/task.h>
 #include <kern/thread.h>
+#include <libkern/c++/OSData.h>
 #include <mach/mach_time.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -30,8 +32,14 @@
 #include "Tb710fuWifiManifest.h"
 #include "Tb710fuWifiPcie.h"
 #include "Tb710fuWifiRegs.h"
+#include "nw_abi.h"
 
 extern "C" void tb710fu_wifi_net_start(void);
+extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6]);
+extern "C" void tb710fu_wifi_net_set_link(int up, uint64_t baud);
+extern "C" void tb710fu_wifi_net_rx(const uint8_t *eth, size_t len);
+extern "C" void _disable_preemption(void);
+extern "C" void _enable_preemption(void);
 
 /* Same public layout as the other TB710FU drivers, so the merge only adds a weak call. */
 extern "C" volatile int32_t native_tb710fu_wifi_stats[16];
@@ -608,21 +616,557 @@ int stage2(void)
     return 0;
 }
 
-/* ---- stage 3/4: the transport between this host and the firmware is not wired in this milestone. The QRTR/QMI
- * and HTC/WMI builders live in Tb710fuWifiProto.c and are covered by the host tests, so the encoders cannot silently
- * drift; the driver reports the missing pipe assignment rather than faking a ready WMI. ---- */
-int stageProto(uint32_t needStage)
+/* ---- stage 3-5: Ath12kWifi (MHI + QRTR/QMI + HTC/WMI + mac80211/cfg80211 + Tb710fuWifiNet) ---- */
+constexpr unsigned kArenaBlocks = 16384;
+constexpr uint32_t kDbiMsiAddrLo = 0x820u;
+constexpr uint32_t kDbiMsiAddrHi = 0x824u;
+constexpr uint32_t kDbiMsiEnable0 = 0x828u;
+constexpr uint32_t kDbiMsiMask0 = 0x82cu;
+constexpr uint32_t kDbiMsiStatus0 = 0x830u;
+
+struct WifiArena {
+    IOBufferMemoryDescriptor *buffer;
+    IOMemoryMap *wcMap;
+    uint8_t *va;
+    uint64_t iova;
+    size_t bytes;
+    struct Block {
+        uint32_t off;
+        uint32_t size;
+        bool used;
+    } *blocks;
+    unsigned count;
+    size_t used;
+    size_t peak;
+    unsigned failures;
+};
+
+WifiArena gArena;
+uint32_t gPcieCap;
+uint32_t gMsiCap;
+volatile uint32_t gMsiCount;
+volatile uint32_t gMsiBits;
+volatile bool gAth12kActive;
+
+bool arenaInit(void)
 {
-    (void)needStage;
-    static const char *text = "QRTR/QMI transport over MHI pipes not implemented in this milestone";
-    logText(text);
-    return WIFI_ERR_PROTO;
+    static const size_t kSizes[] = { 40u << 20, 32u << 20, 24u << 20 };
+    for (size_t s = 0; s < sizeof(kSizes) / sizeof(kSizes[0]); ++s) {
+        const size_t bytes = kSizes[s];
+        IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
+            bytes, 0xfffffffffffff000ull);
+        if (!buf) {
+            continue;
+        }
+        if (buf->prepare() != kIOReturnSuccess) {
+            buf->release();
+            continue;
+        }
+        uint8_t *cachedVa = static_cast<uint8_t *>(buf->getBytesNoCopy());
+        IOByteCount segLen = 0;
+        const uint64_t pa = buf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+        if (!cachedVa || !pa || segLen < bytes) {
+            buf->complete();
+            buf->release();
+            continue;
+        }
+        bzero(cachedVa, bytes);
+        cleanToPoc(cachedVa, bytes);
+        IOMemoryDescriptor *physDesc = IOMemoryDescriptor::withPhysicalAddress(pa, bytes, kIODirectionInOut);
+        IOMemoryMap *wcMap = physDesc ? physDesc->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        if (physDesc) {
+            physDesc->release();
+        }
+        if (!wcMap) {
+            buf->complete();
+            buf->release();
+            continue;
+        }
+        auto *blocks = static_cast<WifiArena::Block *>(IOMallocData(kArenaBlocks * sizeof(WifiArena::Block)));
+        if (!blocks) {
+            wcMap->release();
+            buf->complete();
+            buf->release();
+            return false;
+        }
+        gArena.buffer = buf;
+        gArena.wcMap = wcMap;
+        gArena.va = reinterpret_cast<uint8_t *>(wcMap->getVirtualAddress());
+        gArena.iova = pa;
+        gArena.bytes = bytes;
+        gArena.blocks = blocks;
+        gArena.blocks[0] = { 4096u, (uint32_t)(bytes - 4096u), false }; /* page 0 = iMSI sink */
+        gArena.count = 1;
+        gArena.used = 4096u;
+        gArena.peak = 4096u;
+        gArena.failures = 0;
+        printf("TB710FU Wifi: DMA arena %u MiB pa=%llx va=%p (Normal-NC)\n",
+               (unsigned)(bytes >> 20), (unsigned long long)pa, (void *)gArena.va);
+        return true;
+    }
+    return false;
 }
 
-int stageNet(void)
+void *arenaAlloc(size_t n, uint64_t *bus)
 {
-    tb710fu_wifi_net_start();
+    if (!gArena.va || !n) {
+        return nullptr;
+    }
+    n = (n + 63u) & ~(size_t)63u;
+    if (n >= 4096u) {
+        n = (n + 4095u) & ~(size_t)4095u;
+    }
+    uint64_t align = 64u;
+    if (n >= 4096u) {
+        align = 4096u;
+        while (align < n && align < (16u << 20)) {
+            align <<= 1;
+        }
+    }
+    for (unsigned i = 0; i < gArena.count; ++i) {
+        WifiArena::Block &b = gArena.blocks[i];
+        if (b.used) {
+            continue;
+        }
+        const uint64_t curPa = gArena.iova + b.off;
+        const uint64_t alignedPa = (curPa + align - 1u) & ~(align - 1u);
+        const uint64_t pad64 = alignedPa - curPa;
+        if (pad64 > b.size || (uint64_t)b.size - pad64 < n) {
+            continue;
+        }
+        const uint32_t pad = (uint32_t)pad64;
+        const uint32_t start = b.off + pad;
+        const bool tail = (uint64_t)b.size > (uint64_t)pad + n;
+        const unsigned extra = (pad ? 1u : 0u) + (tail ? 1u : 0u);
+        if (gArena.count + extra > kArenaBlocks) {
+            continue;
+        }
+        const WifiArena::Block whole = b;
+        if (extra) {
+            memmove(&gArena.blocks[i + extra], &gArena.blocks[i],
+                    (gArena.count - i) * sizeof(WifiArena::Block));
+            gArena.count += extra;
+        }
+        unsigned at = i;
+        if (pad) {
+            gArena.blocks[at] = { whole.off, pad, false };
+            ++at;
+        }
+        gArena.blocks[at] = { start, (uint32_t)n, true };
+        if (tail) {
+            gArena.blocks[at + 1] = { start + (uint32_t)n, whole.size - pad - (uint32_t)n, false };
+        }
+        uint8_t *p = gArena.va + start;
+        gArena.used += n;
+        if (gArena.used > gArena.peak) {
+            gArena.peak = gArena.used;
+        }
+        bzero(p, n);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (bus) {
+            *bus = gArena.iova + start;
+        }
+        return p;
+    }
+    ++gArena.failures;
+    printf("TB710FU Wifi: DMA arena full want=%zu used=%zu/%zu blocks=%u\n",
+           n, gArena.used, gArena.bytes, gArena.count);
+    return nullptr;
+}
+
+void arenaFree(void *p)
+{
+    if (!p || !gArena.va || (uint8_t *)p < gArena.va || (uint8_t *)p >= gArena.va + gArena.bytes) {
+        return;
+    }
+    const uint32_t off = (uint32_t)((uint8_t *)p - gArena.va);
+    for (unsigned i = 0; i < gArena.count; ++i) {
+        if (gArena.blocks[i].off != off || !gArena.blocks[i].used) {
+            continue;
+        }
+        gArena.used -= gArena.blocks[i].size;
+        gArena.blocks[i].used = false;
+        if (i + 1 < gArena.count && !gArena.blocks[i + 1].used) {
+            gArena.blocks[i].size += gArena.blocks[i + 1].size;
+            memmove(&gArena.blocks[i + 1], &gArena.blocks[i + 2],
+                    (gArena.count - i - 2) * sizeof(WifiArena::Block));
+            --gArena.count;
+        }
+        if (i > 0 && !gArena.blocks[i - 1].used) {
+            gArena.blocks[i - 1].size += gArena.blocks[i].size;
+            memmove(&gArena.blocks[i], &gArena.blocks[i + 1],
+                    (gArena.count - i - 1) * sizeof(WifiArena::Block));
+            --gArena.count;
+        }
+        return;
+    }
+}
+
+uint64_t pNowNs(void)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+uint64_t pBootNs(void)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+    return ns;
+}
+
+uint64_t pNow(void) { return pNowNs() / 1000000ull; }
+void pSleep(unsigned int ms) { IOSleep(ms); }
+void pBusyDelayUs(unsigned int us) { IODelay(us); }
+void pHalt(void) { for (;;) IOSleep(1000); }
+
+void pPoll(void)
+{
+    if (gWifi.pci.dbi) {
+        const uint32_t status = gWifi.pci.dbi[kDbiMsiStatus0 >> 2];
+        if (status) {
+            gWifi.pci.dbi[kDbiMsiStatus0 >> 2] = status;
+            __asm__ volatile("dsb sy" ::: "memory");
+            gMsiCount = gMsiCount + 1;
+            gMsiBits = gMsiBits | status;
+            nw_wifi_irq_pending(status);
+        }
+    }
+    nw_wifi_poll();
+}
+
+void pLog(int level, const char *line)
+{
+    if (!line || level > 6) {
+        return;
+    }
+    static uint32_t recent[16];
+    uint32_t h = 2166136261u;
+    for (const char *c = line; *c; ++c) {
+        h = (h ^ (uint8_t)*c) * 16777619u;
+    }
+    h ^= (uint32_t)level;
+    for (unsigned i = 0; i < 16; ++i) {
+        if (recent[i] == h) {
+            return;
+        }
+    }
+    memmove(&recent[1], &recent[0], sizeof(recent) - sizeof(recent[0]));
+    recent[0] = h;
+    printf("TB710FU Wifi[nw:%d]: %.120s\n", level, line);
+}
+
+void *hAlloc(size_t n)
+{
+    uint8_t *p = static_cast<uint8_t *>(IOMallocData(n + 16));
+    if (!p) {
+        return nullptr;
+    }
+    *reinterpret_cast<size_t *>(p) = n + 16;
+    return p + 16;
+}
+
+void hFree(void *q)
+{
+    if (!q) {
+        return;
+    }
+    uint8_t *p = static_cast<uint8_t *>(q) - 16;
+    IOFreeData(p, *reinterpret_cast<size_t *>(p));
+}
+
+void *pDmaAlloc(size_t n, uint64_t *bus) { return arenaAlloc(n, bus); }
+void pDmaFree(size_t, void *p, uint64_t) { arenaFree(p); }
+uint64_t pDmaMap(void *p, size_t, int)
+{
+    if (!gArena.va || (uint8_t *)p < gArena.va || (uint8_t *)p >= gArena.va + gArena.bytes) {
+        return 0;
+    }
+    return gArena.iova + (uint64_t)((uint8_t *)p - gArena.va);
+}
+void pDmaSync(uint64_t, size_t, int)
+{
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+struct FwCacheSlot {
+    char name[32];
+    struct tb710fu_wifi_fw fw;
+    bool tried;
+};
+FwCacheSlot gFwCache[8];
+
+bool deriveMacFile(const uint8_t **data, size_t *size)
+{
+    static char text[40];
+    static size_t len;
+    if (!len) {
+        uint64_t seed = 0x5442373130465700ull;
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        if (chosen) {
+            OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+            if (id && id->getLength() >= sizeof(seed)) {
+                uint64_t chip = 0;
+                memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));
+                if (chip) {
+                    seed = chip ^ 0x5749464930313130ull;
+                }
+            }
+            chosen->release();
+        }
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (unsigned i = 0; i < 8; ++i) {
+            h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
+        }
+        uint8_t m[6];
+        for (unsigned i = 0; i < 6; ++i) {
+            m[i] = (uint8_t)(h >> (8 * i));
+        }
+        m[0] = (uint8_t)((m[0] & 0xfeu) | 0x02u);
+        len = (size_t)snprintf(text, sizeof(text), "address=%02x%02x%02x%02x%02x%02x\n",
+                               m[0], m[1], m[2], m[3], m[4], m[5]);
+    }
+    *data = reinterpret_cast<const uint8_t *>(text);
+    *size = len;
+    return true;
+}
+
+int pFwGet(const char *path, const uint8_t **data, size_t *size)
+{
+    if (!path || !data || !size) {
+        return -1;
+    }
+    const char *base = path;
+    for (const char *c = path; *c; ++c) {
+        if (*c == '/') {
+            base = c + 1;
+        }
+    }
+    if (strcmp(base, "wlan_mac.bin") == 0) {
+        return deriveMacFile(data, size) ? 0 : -1;
+    }
+    FwCacheSlot *slot = nullptr;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (gFwCache[i].tried && strcmp(gFwCache[i].name, base) == 0) {
+            slot = &gFwCache[i];
+            break;
+        }
+    }
+    if (!slot) {
+        for (unsigned i = 0; i < 8; ++i) {
+            if (!gFwCache[i].tried) {
+                slot = &gFwCache[i];
+                strlcpy(slot->name, base, sizeof(slot->name));
+                slot->tried = true;
+                break;
+            }
+        }
+    }
+    if (!slot) {
+        return -1;
+    }
+    if (!slot->fw.bytes) {
+        const int err = tb710fu_wifi_fw_load(nullptr, base, base, 64u, 16u << 20, &slot->fw);
+        if (err) {
+            printf("TB710FU Wifi: fw_get(%s) missing (err=%d)\n", base, err);
+            return -1;
+        }
+        printf("TB710FU Wifi: fw_get(%s) loaded %llu bytes\n", base, (unsigned long long)slot->fw.size);
+    }
+    *data = slot->fw.bytes;
+    *size = (size_t)slot->fw.size;
     return 0;
+}
+
+bool findPciCaps(void)
+{
+    gPcieCap = 0;
+    gMsiCap = 0;
+    uint8_t cap = (uint8_t)(gWifi.pci.cfg[0x34 >> 2] & 0xffu);
+    for (unsigned guard = 0; cap >= 0x40u && guard < 48u; ++guard) {
+        const uint32_t w = gWifi.pci.cfg[cap >> 2];
+        if ((w & 0xffu) == 0x10u) {
+            gPcieCap = cap;
+        }
+        if ((w & 0xffu) == 0x05u) {
+            gMsiCap = cap;
+        }
+        cap = (uint8_t)(w >> 8);
+    }
+    return gPcieCap != 0 && gMsiCap != 0;
+}
+
+int pCfgRead(int off, int size, uint32_t *v)
+{
+    uint32_t o = (uint32_t)off;
+    if (o & 0x80000000u) {
+        o = gPcieCap + (o & 0x7fffffffu);
+    }
+    const uint32_t w = gWifi.pci.cfg[(o & ~3u) >> 2];
+    *v = (size == 4) ? w : (size == 2) ? ((w >> ((o & 2u) * 8u)) & 0xffffu)
+                                       : ((w >> ((o & 3u) * 8u)) & 0xffu);
+    return 0;
+}
+
+int pCfgWrite(int off, int size, uint32_t v)
+{
+    uint32_t o = (uint32_t)off;
+    if (o & 0x80000000u) {
+        o = gPcieCap + (o & 0x7fffffffu);
+    }
+    if (size == 4) {
+        gWifi.pci.cfg[o >> 2] = v;
+        __asm__ volatile("dsb sy" ::: "memory");
+        return 0;
+    }
+    const unsigned shift = (size == 2 ? (o & 2u) : (o & 3u)) * 8u;
+    const uint32_t mask = (size == 2 ? 0xffffu : 0xffu) << shift;
+    gWifi.pci.cfg[(o & ~3u) >> 2] = (gWifi.pci.cfg[(o & ~3u) >> 2] & ~mask) | ((v << shift) & mask);
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
+}
+
+int pMsiTarget(uint32_t *lo, uint32_t *hi, uint32_t *data)
+{
+    *lo = (uint32_t)gArena.iova;
+    *hi = (uint32_t)(gArena.iova >> 32);
+    *data = 0;
+    return 0;
+}
+
+void onScanDone(void)
+{
+    const int n = nw_wifi_bss_count();
+    printf("TB710FU Wifi: scan complete, %d AP(s) found\n", n);
+    for (int i = 0; i < n && i < 12; ++i) {
+        struct nw_bss_info b = {};
+        if (nw_wifi_bss_get(i, &b) != 0) {
+            continue;
+        }
+        char ssid[33];
+        const size_t slen = b.ssid_len < 32 ? b.ssid_len : 32;
+        memcpy(ssid, b.ssid, slen);
+        ssid[slen] = '\0';
+        printf("  AP[%d]: ssid=\"%s\" freq=%uMHz rssi=%ddBm bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+               i, ssid, b.freq_mhz, (int)b.signal_dbm,
+               b.bssid[0], b.bssid[1], b.bssid[2], b.bssid[3], b.bssid[4], b.bssid[5]);
+    }
+}
+
+void onConnectDone(int result)
+{
+    printf("TB710FU Wifi: connect_done result=%d\n", result);
+    if (result == NW_RES_OK) {
+        tb710fu_wifi_net_set_link(1, 300000000ULL);
+    } else {
+        tb710fu_wifi_net_set_link(0, 0);
+    }
+}
+
+void onLinkLost(int reason)
+{
+    printf("TB710FU Wifi: link_lost reason=%d\n", reason);
+    tb710fu_wifi_net_set_link(0, 0);
+}
+
+void onRx(const uint8_t *eth, size_t len)
+{
+    tb710fu_wifi_net_rx(eth, len);
+}
+
+int stageAth12k(uint32_t mode)
+{
+    uint32_t smmuBank = 0;
+    if (smmuPreflight(&smmuBank)) {
+        return WIFI_ERR_SMMU;
+    }
+    native_tb710fu_wifi_stats[11] = (int32_t)smmuBank;
+    if (!arenaInit()) {
+        logText("DMA arena allocation failed");
+        return WIFI_ERR_DMA;
+    }
+    if (!findPciCaps()) {
+        logText("PCIe/MSI capabilities not found");
+        return WIFI_ERR_MHI;
+    }
+    /* Configure DesignWare iMSI receiver on PCIe0 root port to capture endpoint MSI writes to page 0. */
+    if (gWifi.pci.dbi) {
+        gWifi.pci.dbi[kDbiMsiAddrLo >> 2] = (uint32_t)gArena.iova;
+        gWifi.pci.dbi[kDbiMsiAddrHi >> 2] = (uint32_t)(gArena.iova >> 32);
+        gWifi.pci.dbi[kDbiMsiMask0 >> 2] = 0u;
+        gWifi.pci.dbi[kDbiMsiEnable0 >> 2] = 0xffffffffu;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+
+    static const struct lx_platform plat = {
+        pNow, pSleep, pPoll, pLog, pHalt, hAlloc, hFree,
+        pDmaAlloc, pDmaFree, pDmaMap, pDmaSync, pFwGet,
+        pNowNs, pBootNs, pBusyDelayUs, _disable_preemption, _enable_preemption
+    };
+    static struct nw_board board = {};
+    board.bar = const_cast<uint32_t *>(gWifi.pci.bar);
+    board.bar_len = gWifi.pci.bar0_size < 0x200000u ? gWifi.pci.bar0_size : 0x200000u;
+    board.device_id = (uint16_t)(gWifi.pci.endpoint_id >> 16);
+    board.msi_cap = (uint16_t)gMsiCap;
+    board.irq_base = 1000;
+    board.cfg_read = pCfgRead;
+    board.cfg_write = pCfgWrite;
+    board.msi_target = pMsiTarget;
+    board.map_phys = nullptr;
+    board.diagnostics = 0;
+
+    static const struct nw_wifi_events events = {
+        onScanDone, onConnectDone, onLinkLost, onRx, nullptr, nullptr, nullptr
+    };
+    nw_wifi_set_platform(&plat);
+    nw_wifi_set_events(&events);
+    nw_wifi_irq_mode(0);
+
+    logText("stage 3: starting Ath12kWifi (MHI + QRTR/QMI + HTC/WMI + mac80211)");
+    const int rc = nw_wifi_start(&plat, &board);
+    if (rc) {
+        printf("TB710FU Wifi: nw_wifi_start failed rc=%d\n", rc);
+        native_tb710fu_wifi_stats[1] = rc;
+        return WIFI_ERR_PROTO;
+    }
+    gAth12kActive = true;
+    native_tb710fu_wifi_stats[0] = 3;
+
+    bool readyLogged = false;
+    uint64_t nextReport = pNow() + 15000ull;
+    for (;;) {
+        const int busy = nw_wifi_step();
+        if (!readyLogged && nw_wifi_stats.stage >= 4) {
+            readyLogged = true;
+            struct nw_wifi_status st = {};
+            nw_wifi_status_get(&st);
+            native_tb710fu_wifi_stats[0] = 4;
+            printf("TB710FU Wifi: stage 4 READY! mac=%02x:%02x:%02x:%02x:%02x:%02x channels=%u msis=%u(%08x)\n",
+                   st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
+                   st.channels, (unsigned)gMsiCount, (unsigned)gMsiBits);
+            if (mode >= 4) {
+                tb710fu_wifi_net_start_mac(st.mac);
+                native_tb710fu_wifi_stats[0] = 5;
+            }
+            const int scanRc = nw_wifi_scan(nullptr, 0);
+            printf("TB710FU Wifi: initial scan queued rc=%d\n", scanRc);
+        }
+        const uint64_t now = pNow();
+        if (now >= nextReport) {
+            nextReport = now + 30000ull;
+            struct nw_wifi_status st = {};
+            nw_wifi_status_get(&st);
+            printf("TB710FU Wifi: heartbeat stage=%u sta=%u bss=%u scans=%u frames=%u msi=%u(%08x) dma=%zu/%zuK\n",
+                   nw_wifi_stats.stage, st.state, nw_wifi_stats.bss_seen, nw_wifi_stats.scans,
+                   nw_wifi_stats.frames, (unsigned)gMsiCount, (unsigned)gMsiBits,
+                   gArena.used >> 10, gArena.bytes >> 10);
+        }
+        if (!busy) {
+            IOSleep(1);
+        }
+    }
 }
 
 void wifiWorker(void *, wait_result_t)
@@ -638,10 +1182,6 @@ void wifiWorker(void *, wait_result_t)
     if (error) {
         native_tb710fu_wifi_stats[1] = (int32_t)error;
         printf("TB710FU Wifi: stage 1 failed (%d)\n", error);
-        /* Diagnostics for ERR_LINK: the PCIe power step records the LTSSM word,
-         * port_debug0 (bits 5:0 are the LTSSM state, L0 is 0x11) and
-         * port_debug1 (bit 4 set once the link is trained). Without these the
-         * only visible symptom is "link did not come up". */
         printf("TB710FU Wifi: link diag ltssm=%08x dbg0=%08x dbg1=%08x "
                "gdsc=%08x gdsc_phy=%08x halt=%02x linkctl=%08x\n",
                (unsigned)gWifi.pci.ltssm, (unsigned)gWifi.pci.port_debug0,
@@ -652,7 +1192,7 @@ void wifiWorker(void *, wait_result_t)
         return;
     }
     native_tb710fu_wifi_stats[0] = 1;
-    if (mode >= 2) {
+    if (mode == 2) {
         error = stage2();
         if (error) {
             native_tb710fu_wifi_stats[1] = (int32_t)error;
@@ -662,35 +1202,74 @@ void wifiWorker(void *, wait_result_t)
             return;
         }
         native_tb710fu_wifi_stats[0] = 2;
-    }
-    if (mode >= 3) {
-        error = stageProto(3);
-        native_tb710fu_wifi_stats[1] = (int32_t)error;
-        printf("TB710FU Wifi: stage 3 is scaffolding only (%d), no QMI exchange\n", error);
-        if (mode < 5) {
-            thread_terminate(current_thread());
-            return;
-        }
-    }
-    if (mode >= 4) {
-        error = stageProto(4);
-        native_tb710fu_wifi_stats[1] = (int32_t)error;
-        printf("TB710FU Wifi: stage 4 is scaffolding only (%d)\n", error);
-        if (mode < 5) {
-            thread_terminate(current_thread());
-            return;
-        }
-    }
-    if (mode >= 5) {
-        error = stageNet();
+    } else if (mode >= 3) {
+        error = stageAth12k(mode);
         if (error) {
             native_tb710fu_wifi_stats[1] = (int32_t)error;
+            printf("TB710FU Wifi: stageAth12k failed (%d)\n", error);
         }
     }
     thread_terminate(current_thread());
 }
 
 } /* namespace */
+
+extern "C" void tb710fu_wifi_cdc_command(const char *arg)
+{
+    if (!gAth12kActive) {
+        printf("TB710FU Wifi: not active (stage=%d err=%d)\n",
+               (int)native_tb710fu_wifi_stats[0], (int)native_tb710fu_wifi_stats[1]);
+        return;
+    }
+    while (arg && *arg == ' ') {
+        ++arg;
+    }
+    if (!arg || !*arg || strcmp(arg, "status") == 0) {
+        struct nw_wifi_status st = {};
+        nw_wifi_status_get(&st);
+        printf("TB710FU Wifi: nw_stage=%u sta=%u res=%d mac=%02x:%02x:%02x:%02x:%02x:%02x ch=%u bss=%u frames=%u msi=%u\n",
+               nw_wifi_stats.stage, st.state, st.result,
+               st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
+               st.channels, nw_wifi_stats.bss_seen, nw_wifi_stats.frames, (unsigned)gMsiCount);
+        onScanDone();
+        return;
+    }
+    if (strcmp(arg, "scan") == 0) {
+        const int rc = nw_wifi_scan(nullptr, 0);
+        printf("TB710FU Wifi: scan queued rc=%d\n", rc);
+        return;
+    }
+    if (strcmp(arg, "off") == 0 || strcmp(arg, "disconnect") == 0) {
+        nw_wifi_disconnect();
+        printf("TB710FU Wifi: disconnect queued\n");
+        return;
+    }
+    if (strncmp(arg, "join ", 5) == 0) {
+        const char *p = arg + 5;
+        while (*p == ' ') ++p;
+        const char *sp = strchr(p, ' ');
+        char ssid[33] = {};
+        const char *pass = nullptr;
+        size_t slen = 0, plen = 0;
+        if (sp) {
+            slen = (size_t)(sp - p);
+            if (slen > 32) slen = 32;
+            memcpy(ssid, p, slen);
+            pass = sp + 1;
+            while (*pass == ' ') ++pass;
+            plen = strlen(pass);
+            if (!plen) pass = nullptr;
+        } else {
+            slen = strlen(p);
+            if (slen > 32) slen = 32;
+            memcpy(ssid, p, slen);
+        }
+        const int rc = nw_wifi_connect(reinterpret_cast<const uint8_t *>(ssid), slen, nullptr, pass, plen);
+        printf("TB710FU Wifi: join \"%s\" (%s) rc=%d\n", ssid, pass ? "psk" : "open", rc);
+        return;
+    }
+    printf("TB710FU Wifi: usage: wifi [status|scan|join <ssid> [pass]|disconnect]\n");
+}
 
 extern "C" void tb710fu_wifi_probe(void)
 {

@@ -16,15 +16,19 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
 #include <mach/kmod.h>
+#include <net/kpi_interface.h>
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/kpi_mbuf.h>
 
 #include "Tb710fuWifiSlots.h"
+#include "nw_abi.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" volatile int32_t native_tb710fu_wifi_stats[16];
@@ -77,6 +81,11 @@ const OSMetaClass *gWifiNetMeta;
 const volatile uint64_t *gLiveFamilyVtable;
 uint64_t gAdoptedVtable[TB710FU_WIFI_SLOT_COUNT];
 Tb710fuWifiNetObj *gActiveController;
+ifnet_t gWifiIfnet;
+uint8_t gRadioMac[6];
+bool gHasRadioMac;
+volatile bool gWifiLinkUp;
+volatile uint64_t gWifiLinkBaud;
 
 bool canonicalKernelVa(uintptr_t addr)
 {
@@ -136,8 +145,7 @@ void deriveBoardMac(uint8_t out[6])
 
 bool linkIsActive()
 {
-    /* Only a completed WMI stage could bring this link up; stage 3/4 are scaffolding in this milestone. */
-    return native_tb710fu_wifi_stats[0] >= 4 && native_tb710fu_wifi_stats[1] == 0;
+    return gWifiLinkUp;
 }
 
 const OSMetaClass *wifi_getMetaClass(const void *)
@@ -180,6 +188,16 @@ IOReturn wifi_disable(void *self, void *)
 uint32_t wifi_outputPacket(void *self, void *mbuf, void *)
 {
     if (mbuf) {
+        if (gWifiLinkUp) {
+            mbuf_t m = reinterpret_cast<mbuf_t>(mbuf);
+            const size_t len = mbuf_pkthdr_len(m);
+            if (len >= 14 && len <= 2048) {
+                uint8_t frame[2048];
+                if (mbuf_copydata(m, 0, len, frame) == 0) {
+                    (void)nw_wifi_tx(frame, len);
+                }
+            }
+        }
         typedef void (*FreePktFn)(void *, void *, uint32_t);
         FreePktFn freePkt = familySlot<FreePktFn>(kSlotFreePacket);
         freePkt(self, mbuf, 0);
@@ -195,7 +213,11 @@ bool wifi_start(void *self, IOService *provider)
 {
     Tb710fuWifiNetObj *obj = reinterpret_cast<Tb710fuWifiNetObj *>(self);
     IOService *svc = reinterpret_cast<IOService *>(self);
-    deriveBoardMac(obj->mac);
+    if (gHasRadioMac) {
+        memcpy(obj->mac, gRadioMac, sizeof(obj->mac));
+    } else {
+        deriveBoardMac(obj->mac);
+    }
     printf("TB710FU WifiNet: start MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
            obj->mac[0], obj->mac[1], obj->mac[2], obj->mac[3], obj->mac[4], obj->mac[5]);
 
@@ -215,7 +237,17 @@ bool wifi_start(void *self, IOService *provider)
         return false;
     }
     obj->iface = iface;
-    printf("TB710FU WifiNet: interface attached (%p), link down until WMI exists\n", (void *)iface);
+    OSString *bsdName = OSDynamicCast(OSString, iface->getProperty("BSD Name"));
+    if (bsdName && bsdName->getCStringNoCopy()) {
+        ifnet_t ifp = nullptr;
+        if (ifnet_find_by_name(bsdName->getCStringNoCopy(), &ifp) == 0 && ifp) {
+            gWifiIfnet = ifp;
+        }
+        printf("TB710FU WifiNet: interface %s attached (%p, ifnet=%p)\n",
+               bsdName->getCStringNoCopy(), (void *)iface, (void *)gWifiIfnet);
+    } else {
+        printf("TB710FU WifiNet: interface attached (%p)\n", (void *)iface);
+    }
     return true;
 }
 
@@ -370,11 +402,60 @@ void wifiNetWorker(void *, wait_result_t)
 
 extern "C" void tb710fu_wifi_net_start(void)
 {
+    if (gActiveController) {
+        return;
+    }
     thread_t thread = nullptr;
     if (kernel_thread_start(wifiNetWorker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
         printf("TB710FU WifiNet: worker started\n");
     } else {
         printf("TB710FU WifiNet: worker spawn failed\n");
+    }
+}
+
+extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6])
+{
+    if (mac) {
+        memcpy(gRadioMac, mac, 6);
+        gHasRadioMac = true;
+    }
+    tb710fu_wifi_net_start();
+}
+
+extern "C" void tb710fu_wifi_net_set_link(int up, uint64_t baud)
+{
+    gWifiLinkUp = (up != 0);
+    gWifiLinkBaud = baud ? baud : (up ? 300000000ULL : 0ULL);
+    if (!gActiveController || !gLiveFamilyVtable) {
+        return;
+    }
+    typedef bool (*SetLinkFn)(void *, uint32_t, const void *, uint64_t, void *);
+    SetLinkFn setLink = familySlot<SetLinkFn>(kSlotSetLinkStatus);
+    setLink(gActiveController,
+            gWifiLinkUp ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid,
+            nullptr, gWifiLinkUp ? gWifiLinkBaud : 0ULL, nullptr);
+}
+
+extern "C" void tb710fu_wifi_net_rx(const uint8_t *eth, size_t len)
+{
+    if (!gWifiIfnet || !eth || len < 14 || len > 2048) {
+        return;
+    }
+    mbuf_t m = nullptr;
+    if (mbuf_allocpacket(MBUF_DONTWAIT, len, nullptr, &m) != 0 || !m) {
+        return;
+    }
+    if (mbuf_copyback(m, 0, len, eth, MBUF_DONTWAIT) != 0) {
+        mbuf_freem(m);
+        return;
+    }
+    mbuf_pkthdr_setlen(m, len);
+    mbuf_pkthdr_setrcvif(m, gWifiIfnet);
+    struct ifnet_stat_increment_param inc = {};
+    inc.packets_in = 1;
+    inc.bytes_in = (uint32_t)len;
+    if (ifnet_input(gWifiIfnet, m, &inc) != 0) {
+        mbuf_freem(m);
     }
 }
