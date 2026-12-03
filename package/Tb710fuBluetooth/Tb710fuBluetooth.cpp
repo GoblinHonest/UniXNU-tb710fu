@@ -520,8 +520,11 @@ bool stageResetAndVersion()
     const uint8_t code = baudCode(fast.baud);
     if (code == 0xffu) return failStage(2, -EINVAL);
 
-    /* hci_qca's qca_set_baudrate: flow control off, the vendor command at the old rate, then the host
-     * side moves. Bytes still in the FIFO belong to the old rate. */
+    /* QCA WCN7850 baud switch (matches UniXNU-sheng qbt_linux.c:76-87):
+     * 1. Flow control off (host RTS deasserted while switching).
+     * 2. Send 0xFC48 at 115200 WITHOUT waiting for a reply (chip switches baud before replying).
+     * 3. Wait 2 ms for the 5-byte command to leave TX, then switch host GCC clock + GENI rate.
+     * 4. Turn flow control back ON and drain/settle the 0x92 reply at the new baud rate. */
     if (tb_bt_geni_set_flow(&gGeni, false)) return failStage(2, -EIO);
     uint32_t drained = 0;
     for (unsigned i = 0; i < 4u; ++i) {
@@ -530,11 +533,20 @@ bool stageResetAndVersion()
         (void)tb_bt_geni_read(&gGeni, junk, sizeof junk, &got);
         drained += got;
     }
-    if (tb_bt_qca_set_baudrate(&kQcaIo, code)) return failStage(2, -EIO);
+    const uint8_t baudParam = code;
+    if (hciSend(TB_BT_QCA_SET_BAUD_OPCODE, &baudParam, 1u) < 0) return failStage(2, -EIO);
+    delayMs(2u);
     TbBtClockEvidence evidence = {};
     if (tb_bt_clock_program(&kClockIo, &fast, &evidence)) return failStage(2, -ETIMEDOUT);
     if (tb_bt_geni_set_rate(&gGeni, fast.baud, fast.rate, fast.clk_div)) return failStage(2, -EINVAL);
     if (tb_bt_geni_set_flow(&gGeni, true)) return failStage(2, -EIO);
+    delayMs(30u);
+    for (unsigned i = 0; i < 4u; ++i) {
+        uint8_t junk[64];
+        uint32_t got = 0;
+        (void)tb_bt_geni_read(&gGeni, junk, sizeof junk, &got);
+        drained += got;
+    }
     gPlan = fast;
     native_tb710fu_bt_stats[8] = (int32_t)gGeni.baud;
     native_tb710fu_bt_stats[9] = (int32_t)gGeni.clk_div;
@@ -692,7 +704,7 @@ void readConfig()
 {
     uint32_t level = 0;
     gCfg.log = 1u;
-    gCfg.speed = TB_BT_MAX_SPEED;
+    gCfg.speed = 3000000u; /* matches SM8650 caihong WCN7850 3 Mbaud operating rate */
     gCfg.level = PE_parse_boot_argn("bt", &level, sizeof level) ? level : 0u;
     if (gCfg.level > 4u) gCfg.level = 4u;
     uint32_t value = 0;

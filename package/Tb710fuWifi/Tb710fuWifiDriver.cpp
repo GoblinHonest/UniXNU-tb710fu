@@ -16,6 +16,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/task.h>
 #include <kern/thread.h>
@@ -25,6 +26,9 @@
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include <string.h>
+#include <sys/errno.h>
+#include <sys/kern_control.h>
+#include <sys/kpi_mbuf.h>
 
 #include "Tb710fuWifiBoard.h"
 #include "Tb710fuWifiFirmware.h"
@@ -1218,10 +1222,106 @@ bool setupSmmuArena32(uint32_t *bankOut)
     return true;
 }
 
+struct ControlClient {
+    uint64_t session;
+    uint32_t unit;
+};
+
+kern_ctl_ref gControlRef = nullptr;
+IOLock *gControlLock = nullptr;
+ControlClient *gControlClient = nullptr;
+
 uint64_t gCtrlSession = 0;
 uint64_t gCtrlGen = 0;
 uint32_t gCtrlSeq = 1;
 bool gCtrlScanQueued = false;
+
+errno_t controlError(int status)
+{
+    switch (status) {
+        case NW_CONTROL_OK: return 0;
+        case NW_CONTROL_INVALID: return EINVAL;
+        case NW_CONTROL_BUSY: return EWOULDBLOCK;
+        case NW_CONTROL_NOT_READY: return ENXIO;
+        case NW_CONTROL_AUTH_FAILED: return EACCES;
+        case NW_CONTROL_TIMED_OUT: return ETIMEDOUT;
+        case NW_CONTROL_UNSUPPORTED: return EOPNOTSUPP;
+        case NW_CONTROL_NO_MEMORY: return ENOBUFS;
+        case NW_CONTROL_NOT_FOUND: return ENOENT;
+        case NW_CONTROL_STALE: return ESTALE;
+        default: return EIO;
+    }
+}
+
+errno_t controlConnect(kern_ctl_ref, sockaddr_ctl *address, void **information)
+{
+    /* Hand off from internal scan-only session to userspace unixnu-wpa_supplicant. */
+    const uint64_t internal = __atomic_exchange_n(&gCtrlSession, 0ull, __ATOMIC_ACQ_REL);
+    if (internal) {
+        nw_wifi_control_detach(internal);
+    }
+    auto *owner = static_cast<ControlClient *>(IOMallocData(sizeof(ControlClient)));
+    if (!owner) return ENOMEM;
+    const int status = nw_wifi_control_attach(&owner->session);
+    if (status) {
+        IOFreeData(owner, sizeof(*owner));
+        return controlError(status);
+    }
+    owner->unit = address->sc_unit;
+    IOLockLock(gControlLock);
+    gControlClient = owner;
+    IOLockUnlock(gControlLock);
+    *information = owner;
+    printf("TB710FU Wifi: kern_control client connected unit=%u sess=%llu\n",
+           (unsigned)owner->unit, (unsigned long long)owner->session);
+    return 0;
+}
+
+errno_t controlDisconnect(kern_ctl_ref, uint32_t, void *information)
+{
+    if (!information) return 0;
+    auto *owner = static_cast<ControlClient *>(information);
+    nw_wifi_control_detach(owner->session);
+    IOLockLock(gControlLock);
+    if (gControlClient == owner) gControlClient = nullptr;
+    IOLockUnlock(gControlLock);
+    printf("TB710FU Wifi: kern_control client disconnected sess=%llu\n",
+           (unsigned long long)owner->session);
+    IOFreeData(owner, sizeof(*owner));
+    return 0;
+}
+
+int controlReadMbuf(void *source, void *destination, size_t length)
+{
+    return mbuf_copydata(static_cast<mbuf_t>(source), 0, length, destination);
+}
+
+errno_t controlReceive(kern_ctl_ref, uint32_t, void *information, mbuf_t packet, int)
+{
+    auto *owner = static_cast<ControlClient *>(information);
+    const int status = nw_wifi_control_receive(owner->session, mbuf_pkthdr_len(packet), controlReadMbuf, packet);
+    mbuf_freem(packet);
+    return controlError(status);
+}
+
+void controlReceived(kern_ctl_ref, uint32_t, void *information, int)
+{
+    nw_wifi_control_writable(static_cast<ControlClient *>(information)->session);
+}
+
+errno_t controlGetOption(kern_ctl_ref, uint32_t, void *information, int option, void *bytes, size_t *length)
+{
+    if (option != NW_CONTROL_GET_SESSION) return ENOPROTOOPT;
+    if (!length) return EINVAL;
+    if (!bytes || *length < sizeof(uint64_t)) {
+        *length = sizeof(uint64_t);
+        return EMSGSIZE;
+    }
+    const uint64_t session = static_cast<ControlClient *>(information)->session;
+    memcpy(bytes, &session, sizeof(session));
+    *length = sizeof(session);
+    return 0;
+}
 
 int ctrlCopyReader(void *ctx, void *dst, size_t len)
 {
@@ -1231,12 +1331,13 @@ int ctrlCopyReader(void *ctx, void *dst, size_t len)
 
 int sendCtrlRequest(unsigned op)
 {
-    if (!gCtrlSession) return NW_CONTROL_NOT_READY;
+    const uint64_t sess = __atomic_load_n(&gCtrlSession, __ATOMIC_ACQUIRE);
+    if (!sess) return NW_CONTROL_NOT_READY;
     uint8_t buf[NW_CONTROL_HEADER_SIZE + 256];
     struct nw_control_builder b = {};
     const uint32_t seq = __atomic_fetch_add(&gCtrlSeq, 1u, __ATOMIC_RELAXED);
     const uint64_t gen = (op == NW_CONTROL_INFO) ? 0ull : __atomic_load_n(&gCtrlGen, __ATOMIC_ACQUIRE);
-    if (nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST, op, seq, gCtrlSession, gen, 0)) {
+    if (nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST, op, seq, sess, gen, 0)) {
         return NW_CONTROL_INVALID;
     }
     if (op == NW_CONTROL_SCAN) {
@@ -1252,12 +1353,25 @@ int sendCtrlRequest(unsigned op)
             return NW_CONTROL_INVALID;
         }
     }
-    return nw_wifi_control_receive(gCtrlSession, b.length, ctrlCopyReader, b.bytes);
+    return nw_wifi_control_receive(sess, b.length, ctrlCopyReader, b.bytes);
 }
 
 int ctrlSend(void *, uint64_t session, const void *bytes, size_t length)
 {
-    if (!session || session != gCtrlSession) return NW_CONTROL_SEND_CLOSED;
+    if (!session) return NW_CONTROL_SEND_CLOSED;
+    if (gControlLock) {
+        IOLockLock(gControlLock);
+        const bool active = gControlClient && gControlClient->session == session;
+        const uint32_t unit = active ? gControlClient->unit : 0;
+        IOLockUnlock(gControlLock);
+        if (active) {
+            const errno_t result = ctl_enqueuedata(gControlRef, unit, const_cast<void *>(bytes), length, CTL_DATA_EOR);
+            if (!result) return NW_CONTROL_SEND_OK;
+            if (result == ENOBUFS || result == EWOULDBLOCK) return NW_CONTROL_SEND_AGAIN;
+            return NW_CONTROL_SEND_CLOSED;
+        }
+    }
+    if (session != __atomic_load_n(&gCtrlSession, __ATOMIC_ACQUIRE)) return NW_CONTROL_SEND_CLOSED;
     struct nw_control_view view = {};
     if (nw_control_decode(bytes, length, &view) == 0) {
         if (view.header.generation) {
@@ -1283,6 +1397,26 @@ int ctrlSend(void *, uint64_t session, const void *bytes, size_t length)
     return NW_CONTROL_SEND_OK;
 }
 void ctrlWake(void *) {}
+
+int controlStart(void)
+{
+    if (gControlRef) return 0;
+    if (!gControlLock) gControlLock = IOLockAlloc();
+    if (!gControlLock) return ENOMEM;
+    struct kern_ctl_reg registration = {};
+    snprintf(registration.ctl_name, sizeof(registration.ctl_name), "%s", NW_CONTROL_NAME);
+    registration.ctl_flags = CTL_FLAG_PRIVILEGED | CTL_FLAG_REG_EXTENDED;
+    registration.ctl_sendsize = 256u * 1024u;
+    registration.ctl_recvsize = 512u * 1024u;
+    registration.ctl_connect = controlConnect;
+    registration.ctl_disconnect = controlDisconnect;
+    registration.ctl_send = controlReceive;
+    registration.ctl_getopt = controlGetOption;
+    registration.ctl_rcvd = controlReceived;
+    const errno_t result = ctl_register(&registration, &gControlRef);
+    printf("TB710FU Wifi: kern_control register \"%s\" rc=%d\n", NW_CONTROL_NAME, (int)result);
+    return result;
+}
 
 int stageAth12k(uint32_t mode)
 {
@@ -1349,6 +1483,7 @@ int stageAth12k(uint32_t mode)
     nw_wifi_irq_mode(0);
     /* cfg80211 binds its nl80211 dispatch during nw_wifi_start and requires a control transport
      * to be registered first (otherwise nw_mainline_init returns -EBUSY/-16). */
+    (void)controlStart();
     static const struct nw_control_transport ctrlTransport = { nullptr, ctrlSend, ctrlWake };
     (void)nw_wifi_control_transport_set(&ctrlTransport);
 
