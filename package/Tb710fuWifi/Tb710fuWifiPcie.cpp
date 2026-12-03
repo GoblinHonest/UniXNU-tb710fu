@@ -13,6 +13,8 @@
 #include <libkern/OSByteOrder.h>
 #include <string.h>
 
+extern "C" int tb710fu_wcn_pmu_power_on(void) __attribute__((weak_import));
+
 /* Observation only: each step is printed before it runs, so a bus stall on an unclocked block names itself as the
  * last console line (v34 froze after 'worker started' with no further Wifi output). */
 #define WIFI_STEP(s) IOLog("TB710FU Wifi: pcie step %s\n", (s))
@@ -154,11 +156,18 @@ int tb710fu_wifi_pcie_power(struct Tb710fuWifiPcie *pci)
     tb710fu_wifi_pin_plan(&pins);
     padWrite(pci->tlmm, TB710FU_WIFI_GPIO_PERST, pins.perst_cfg, 0);
     padWrite(pci->tlmm, TB710FU_WIFI_GPIO_WLAN_EN, pins.wlan_cfg, 0);
-    padWrite(pci->tlmm, TB710FU_WIFI_GPIO_BT_EN, pins.bt_cfg, 0);
+    /* Do not drive BT_EN low here: Bluetooth shares the WCN7850 module and owns BT_EN. */
     padWrite(pci->tlmm, TB710FU_WIFI_GPIO_WAKE, pins.wake_cfg, -1);
     if ((regRead(pci->tlmm, TB710FU_WIFI_GPIO_PERST * TB710FU_WIFI_TLMM_STRIDE) & 0x3ffu) !=
         (pins.perst_cfg & 0x3ffu)) {
         return TB710FU_WIFI_PCIE_ERR_PINS;
+    }
+    /* Power the 7 WCN7850 board PMIC rails via cmd-db/RPMh before asserting WLAN_EN. Without this
+     * (v39 wifi=1), host PCIe GDSC/clocks/PHY all came up but LTSSM stalled in POLL_COMPLIANCE
+     * (dbg0=0x...43) because the endpoint had no power. */
+    if (&tb710fu_wcn_pmu_power_on) {
+        const int pmuRc = tb710fu_wcn_pmu_power_on();
+        IOLog("TB710FU Wifi: wcn pmu rc=%d\n", pmuRc);
     }
     /* pcie-qcom.c qcom_pcie_perst_deassert(): "Ensure that PERST# has been asserted for at least 100 ms"
      * before it is released (PCIE_T_PVPERL_MS). The previous sequence held PERST# for only 5 ms, which is

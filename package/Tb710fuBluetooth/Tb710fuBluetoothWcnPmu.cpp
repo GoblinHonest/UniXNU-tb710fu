@@ -44,6 +44,7 @@ struct WcnPmu {
     struct tb_wcn_pmu_state state;
     bool surveyed;
     bool railsOn;
+    volatile int32_t busy;
 };
 
 WcnPmu gWcn;
@@ -122,13 +123,23 @@ bool wcnSetPower(void *, bool on)
         return true;
     }
     if (gWcn.railsOn) return true;
+    /* Serialize concurrent WiFi + BT worker bring-up so both do not race on TCS slot 2. */
+    while (__atomic_exchange_n(&gWcn.busy, 1, __ATOMIC_ACQ_REL) != 0) {
+        IOSleep(1);
+    }
+    if (gWcn.railsOn) {
+        __atomic_store_n(&gWcn.busy, 0, __ATOMIC_RELEASE);
+        return true;
+    }
     if (!wcnSurvey()) {
         printf("TB710FU WcnPmu: refusing to drive the rails, the survey is incomplete\n");
+        __atomic_store_n(&gWcn.busy, 0, __ATOMIC_RELEASE);
         return false;
     }
     if (!gWcn.rscMap) gWcn.rscMap = wcnMap(kWcnRscBase, kWcnRscBytes);
     if (!gWcn.rscMap) {
         printf("TB710FU WcnPmu: RSC not mappable at %llx\n", (unsigned long long)kWcnRscBase);
+        __atomic_store_n(&gWcn.busy, 0, __ATOMIC_RELEASE);
         return false;
     }
 
@@ -141,6 +152,7 @@ bool wcnSetPower(void *, bool on)
                                         sizeof writes / sizeof writes[0]);
         if (!n) {
             printf("TB710FU WcnPmu: rail %u produced no request\n", i);
+            __atomic_store_n(&gWcn.busy, 0, __ATOMIC_RELEASE);
             return false;
         }
         for (unsigned w = 0; w < n; ++w) rscWrite(rsc, 0xd00u + writes[w].offset, writes[w].value);
@@ -152,6 +164,7 @@ bool wcnSetPower(void *, bool on)
         gWcn.state.rail[i].enabled = static_cast<uint32_t>(1u);
     }
     gWcn.railsOn = true;
+    __atomic_store_n(&gWcn.busy, 0, __ATOMIC_RELEASE);
     printf("TB710FU WcnPmu: %u rails enabled\n", static_cast<unsigned>(TB_WCN_RAIL_COUNT));
     return true;
 }
@@ -165,6 +178,13 @@ const TbBtRailOps kWcnRailOps = {wcnSetPower, nullptr};
 void tb710fu_wcn_pmu_install(void)
 {
     tb710fu_bluetooth_set_rail_provider(&kWcnRailOps);
+}
+
+/* Shared idempotent entry point so WiFi (PCIe) and Bluetooth (UART) can both power the 7
+ * WCN7850 PMIC board rails without racing on TCS slot 2. */
+extern "C" int tb710fu_wcn_pmu_power_on(void)
+{
+    return wcnSetPower(nullptr, true) ? 0 : -1;
 }
 
 /* Fills the flight-recorder words the Bluetooth driver publishes, so a failed boot names the
