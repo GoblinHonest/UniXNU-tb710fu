@@ -746,10 +746,75 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
 
     # startDirect() returns silently when any of its five preconditions fails, and every DPU
     # counter stays at zero in that case, so a boot log cannot tell "the DPU never armed"
-    # apart from "the DPU armed and then stalled". Report which condition refused: this is
-    # diagnosis only, the gates themselves are unchanged. v29 showed direct=0 flips=0
-    # mapped=0 mapfail=0 with the fence fix pending, so the arm path had to be observable.
+    # apart from "the DPU armed and then stalled". Report which condition refused, and probe
+    # the active SM8650 SSPP/CTL registers dynamically instead of hardcoding Sheng's
+    # kVig={0x4000,0x6000} / kCtlFlush=0x15018 / mask=0x3 (v36 flipped only the left half of
+    # the 3200x2000 dual-LM panel while the right half stayed on the UEFI splash).
     direct_patches = (
+        ('    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n',
+         '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n'
+         '    struct TbDirectPipe { uint32_t addrOff; uint32_t strideOff; uint32_t delta; uint32_t flushBit; };\n'
+         '    TbDirectPipe tbDirectPipes[8]={};\n'
+         '    unsigned tbDirectPipeCount=0;\n'
+         '    uint32_t tbDirectFlushMask=0x3u;\n'
+         '    uint32_t tbDirectCtlFlush[4]={0x15018u,0,0,0};\n'
+         '    unsigned tbDirectCtlCount=1;\n'
+         '    uint32_t tbDirectBootIova=kBootIova;\n'
+         '    uint32_t tbDirectBootStride=kBootStride;\n'
+         '    void tbProbeDirectPipes() {\n'
+         '        PE_Video video={};\n'
+         '        uint32_t bootBase=kBootIova, bootEnd=kBootIova+0x2b00000u, bootStride=kBootStride;\n'
+         '        if(PE_current_console(&video)==0 && video.v_baseAddr && video.v_baseAddr<0x100000000ull) {\n'
+         '            bootBase=uint32_t(video.v_baseAddr);\n'
+         '            bootStride=uint32_t(video.v_rowBytes);\n'
+         '            uint64_t span=uint64_t(video.v_height)*uint64_t(video.v_rowBytes);\n'
+         '            if(span<0x2b00000ull) span=0x2b00000ull;\n'
+         '            bootEnd=bootBase+uint32_t(span);\n'
+         '        }\n'
+         '        tbDirectBootIova=bootBase; tbDirectBootStride=bootStride;\n'
+         '        struct SsppInfo { uint32_t off; uint32_t bit; const char *name; };\n'
+         '        static constexpr SsppInfo kSspps[]={\n'
+         '            {0x4000u,1u<<0,"VIG0"},{0x6000u,1u<<1,"VIG1"},\n'
+         '            {0x8000u,1u<<2,"VIG2"},{0xa000u,1u<<18,"VIG3"},\n'
+         '            {0x24000u,1u<<11,"DMA0"},{0x26000u,1u<<12,"DMA1"},\n'
+         '            {0x28000u,1u<<24,"DMA2"},{0x2a000u,1u<<25,"DMA3"},\n'
+         '            {0x2c000u,1u<<13,"DMA4"},{0x2e000u,1u<<14,"DMA5"},\n'
+         '        };\n'
+         '        tbDirectPipeCount=0; tbDirectFlushMask=0;\n'
+         '        for(const auto &s : kSspps) {\n'
+         '            const uint32_t a0=mdp[(s.off+0x14u)/4u], st0=mdp[(s.off+0x24u)/4u]&0xffffu;\n'
+         '            if(a0>=bootBase && a0<bootEnd && tbDirectPipeCount<8) {\n'
+         '                tbDirectPipes[tbDirectPipeCount++]={s.off+0x14u,s.off+0x24u,a0-bootBase,s.bit};\n'
+         '                tbDirectFlushMask|=s.bit;\n'
+         '                printf("TB710FU GopDisplay: direct pipe %s rec0 off=%x addr=%08x delta=%x stride=%u bit=%08x\\n",\n'
+         '                       s.name,s.off,a0,a0-bootBase,st0,s.bit);\n'
+         '            }\n'
+         '            const uint32_t a1=mdp[(s.off+0x1cu)/4u], st1=mdp[(s.off+0x28u)/4u]&0xffffu;\n'
+         '            const uint32_t mr=mdp[(s.off+0x170u)/4u];\n'
+         '            if(a1>=bootBase && a1<bootEnd && ((mr&1u) || (bootStride && st1==bootStride)) && tbDirectPipeCount<8) {\n'
+         '                tbDirectPipes[tbDirectPipeCount++]={s.off+0x1cu,s.off+0x28u,a1-bootBase,s.bit};\n'
+         '                tbDirectFlushMask|=s.bit;\n'
+         '                printf("TB710FU GopDisplay: direct pipe %s rec1 off=%x addr=%08x delta=%x stride=%u mr=%x bit=%08x\\n",\n'
+         '                       s.name,s.off,a1,a1-bootBase,st1,mr,s.bit);\n'
+         '            }\n'
+         '        }\n'
+         '        tbDirectCtlCount=0;\n'
+         '        for(unsigned c=0;c<4;++c) {\n'
+         '            const uint32_t base=0x15000u+c*0x1000u;\n'
+         '            const uint32_t intf=mdp[(base+0xf4u)/4u];\n'
+         '            if(intf && tbDirectCtlCount<4) {\n'
+         '                tbDirectCtlFlush[tbDirectCtlCount++]=base+0x18u;\n'
+         '                printf("TB710FU GopDisplay: direct ctl%u active intf=%08x flush_off=%x\\n",c,intf,base+0x18u);\n'
+         '            }\n'
+         '        }\n'
+         '        if(tbDirectCtlCount==0) { tbDirectCtlFlush[0]=kCtlFlush; tbDirectCtlCount=1; }\n'
+         '        if(tbDirectPipeCount==0) {\n'
+         '            tbDirectPipes[0]={0x4014u,0x4024u,0,1u<<0};\n'
+         '            tbDirectPipes[1]={0x6014u,0x6024u,0,1u<<1};\n'
+         '            tbDirectPipeCount=2; tbDirectFlushMask=0x3u;\n'
+         '            printf("TB710FU GopDisplay: direct pipe fallback VIG0+VIG1 boot=%08x..%08x\\n",bootBase,bootEnd);\n'
+         '        }\n'
+         '    }\n'),
         ('        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n',
          '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary) {\n'
          '            printf("TB710FU GopDisplay: direct refused mode=%u map=%d state=%d armed=%d primary=%d dpu_state=%08x\\n",\n'
@@ -763,12 +828,36 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
          '        directOn=true;gDirectDisplay=this;\n',
          '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
+         '        tbProbeDirectPipes();\n'
          '        directOn=true;gDirectDisplay=this;\n'
-         '        printf("TB710FU GopDisplay: direct live mdp=%p pages=%p\\n",(void *)mdp,(void *)directPages);\n'),
+         '        printf("TB710FU GopDisplay: direct live mdp=%p pages=%p pipes=%u mask=%08x ctls=%u\\n",\n'
+         '               (void *)mdp,(void *)directPages,tbDirectPipeCount,tbDirectFlushMask,tbDirectCtlCount);\n'),
         ('        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n',
          '        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {\n'
          '            printf("TB710FU GopDisplay: direct setup failed mdp=%d pages=%d latch=%d fence=%d\\n",\n'
          '                   mdpMap?1:0,directPages?1:0,latchTimer?1:0,fenceTimer?1:0);\n'),
+        ('    void flip(uint32_t iova,uint32_t stride) {\n'
+         '        shownStride=stride;\n'
+         '        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}\n'
+         '        __asm__ volatile("dsb sy" ::: "memory");\n'
+         '        mdp[kCtlFlush/4]=0x3;\n'
+         '        __asm__ volatile("dsb sy" ::: "memory");\n'
+         '    }\n',
+         '    void flip(uint32_t iova,uint32_t stride) {\n'
+         '        shownStride=stride;\n'
+         '        for(unsigned i=0;i<tbDirectPipeCount;++i) {\n'
+         '            const TbDirectPipe &p=tbDirectPipes[i];\n'
+         '            mdp[p.addrOff/4u]=iova+p.delta;\n'
+         '            mdp[p.strideOff/4u]=(mdp[p.strideOff/4u]&0xffff0000u)|(stride&0xffffu);\n'
+         '        }\n'
+         '        __asm__ volatile("dsb sy" ::: "memory");\n'
+         '        for(unsigned c=0;c<tbDirectCtlCount;++c) mdp[tbDirectCtlFlush[c]/4u]=tbDirectFlushMask;\n'
+         '        __asm__ volatile("dsb sy" ::: "memory");\n'
+         '    }\n'),
+        ('        if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n',
+         '        if((mdp[tbDirectCtlFlush[0]/4u]&tbDirectFlushMask) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}\n'),
+        ('        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;\n',
+         '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'),
     )
     for before, after in direct_patches:
         if text.count(before) != 1:
