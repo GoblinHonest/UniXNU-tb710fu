@@ -501,6 +501,43 @@ int tb710fu_wifi_pcie_map_bar(struct Tb710fuWifiPcie *pci)
     return pci->bar ? TB710FU_WIFI_PCIE_OK : TB710FU_WIFI_PCIE_ERR_MAP;
 }
 
+/* Disable ASPM during firmware load and enable endpoint MSI (4 vectors pointing at sinkAddress),
+ * matching UniXNU-sheng WifiProbe.cpp:606-625. Without MSI enabled, WCN7850 PBL cannot signal
+ * BHI completion and fails with BHI_ERRCODE=0xef0e0003 (v45). */
+void tb710fu_wifi_pcie_enable_msi(struct Tb710fuWifiPcie *pci, uint64_t sinkAddress)
+{
+    if (!pci || !pci->cfg || !pci->config_window) {
+        return;
+    }
+    uint8_t cap = (uint8_t)(tb710fu_wifi_pcie_cfg_read(pci, 0x34u) & 0xffu);
+    for (unsigned guard = 0; cap >= 0x40u && guard < 48u; ++guard) {
+        const uint32_t w = tb710fu_wifi_pcie_cfg_read(pci, cap);
+        const uint8_t id = (uint8_t)w;
+        const uint8_t next = (uint8_t)(w >> 8);
+        if (id == 0x10u) {
+            const uint32_t lc = tb710fu_wifi_pcie_cfg_read(pci, cap + 0x10u);
+            tb710fu_wifi_pcie_cfg_write(pci, cap + 0x10u, lc & ~3u);
+        } else if (id == 0x05u) {
+            const bool is64 = ((w >> 16) & 0x80u) != 0u;
+            tb710fu_wifi_pcie_cfg_write(pci, cap + 4u, (uint32_t)sinkAddress);
+            if (is64) {
+                tb710fu_wifi_pcie_cfg_write(pci, cap + 8u, (uint32_t)(sinkAddress >> 32));
+                tb710fu_wifi_pcie_cfg_write(pci, cap + 0xcu, 0u);
+            } else {
+                tb710fu_wifi_pcie_cfg_write(pci, cap + 8u, 0u);
+            }
+            const uint32_t ctl = (w & 0xffffu) | ((((w >> 16) & ~0x70u) | 0x20u | 1u) << 16);
+            tb710fu_wifi_pcie_cfg_write(pci, cap, ctl);
+            ioBarrier();
+            IOLog("TB710FU Wifi: endpoint MSI enabled cap=%02x ctl=%08x is64=%u sink=%llx\n",
+                  (unsigned)cap, tb710fu_wifi_pcie_cfg_read(pci, cap), is64 ? 1u : 0u,
+                  (unsigned long long)sinkAddress);
+        }
+        cap = next;
+    }
+    ioBarrier();
+}
+
 void tb710fu_wifi_pcie_release(struct Tb710fuWifiPcie *pci)
 {
     if (!pci) {

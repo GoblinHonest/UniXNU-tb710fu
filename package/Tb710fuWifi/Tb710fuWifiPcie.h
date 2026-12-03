@@ -50,6 +50,7 @@ int tb710fu_wifi_pcie_config_window(struct Tb710fuWifiPcie *pci);
 int tb710fu_wifi_pcie_claim_bar(struct Tb710fuWifiPcie *pci);
 int tb710fu_wifi_pcie_msi_sink(struct Tb710fuWifiPcie *pci, uint64_t sink);
 int tb710fu_wifi_pcie_map_bar(struct Tb710fuWifiPcie *pci);
+void tb710fu_wifi_pcie_enable_msi(struct Tb710fuWifiPcie *pci, uint64_t sinkAddress);
 void tb710fu_wifi_pcie_release(struct Tb710fuWifiPcie *pci);
 
 uint32_t tb710fu_wifi_pcie_cfg_read(struct Tb710fuWifiPcie *pci, uint32_t offset);

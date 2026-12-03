@@ -431,19 +431,25 @@ int stage2(void)
     const uint32_t sblBytes = amss.size < TB710FU_WIFI_FW_SEGMENT
                                   ? (uint32_t)amss.size
                                   : TB710FU_WIFI_FW_SEGMENT;
-    DmaBlock mhiDma = {}, sblDma = {}, imageDma = {}, tableDma = {};
+    DmaBlock mhiDma = {}, sblDma = {}, imageDma = {}, tableDma = {}, sinkDma = {};
     bool ok = dmaAlloc(plan.total_bytes, &mhiDma) && dmaAlloc(sblBytes, &sblDma) &&
-              dmaAlloc((uint32_t)amss.size, &imageDma) && dmaAlloc(segments * (uint32_t)sizeof(Tb710fuWifiBhieEntry), &tableDma);
+              dmaAlloc((uint32_t)amss.size, &imageDma) &&
+              dmaAlloc(segments * (uint32_t)sizeof(Tb710fuWifiBhieEntry), &tableDma) &&
+              dmaAlloc(4096u, &sinkDma);
     if (!ok) {
         dmaFree(&mhiDma);
         dmaFree(&sblDma);
         dmaFree(&imageDma);
         dmaFree(&tableDma);
+        dmaFree(&sinkDma);
         tb710fu_wifi_fw_release(&amss);
         tb710fu_wifi_fw_release(&m3);
         logText("firmware DMA allocation failed");
         return WIFI_ERR_DMA;
     }
+    bzero(sinkDma.va, 4096u);
+    cleanToPoc(sinkDma.va, 4096u);
+    tb710fu_wifi_pcie_enable_msi(&gWifi.pci, sinkDma.pa);
 
     /* Device addresses: with the SMMU off (or an identity bank) these are the physical addresses. */
     const uint64_t iova = mhiDma.pa;
@@ -514,6 +520,9 @@ int stage2(void)
         logText("MHI register layout unusable");
         return WIFI_ERR_MHI;
     }
+    /* Clear any stale SYSERR left by GLOBAL_RESET before starting BHI (WifiProbe.cpp:599). */
+    mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CTRL, TB710FU_WIFI_MHI_CTRL_RESET);
+    IOSleep(10);
     uint32_t phase = tb710fu_wifi_mhi_begin(&gWifi.mhi, 0, sblDma.pa, sblBytes,
                                             tableDma.pa, entries * (uint32_t)sizeof(Tb710fuWifiBhieEntry), 1);
     const uint64_t start = mach_absolute_time();
@@ -528,8 +537,33 @@ int stage2(void)
             const uint32_t cfg = mhiBarRead((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CFG);
             mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CFG,
                         (cfg & ~mmio.cfg_mask) | mmio.cfg_value);
-            for (unsigned i = 0; i < sizeof(mmio.words) / sizeof(mmio.words[0]); ++i) {
-                mhiBarWrite((void *)gWifi.pci.bar, mmio.words[i][0], mmio.words[i][1]);
+            /* Write full 64-bit context bases and 36-bit (64 GiB) control/data limits so
+             * 0x8_xxxx_xxxx physical addresses on SM8650 are not truncated to 32 bits. */
+            const uint64_t chAddr = iova + plan.ch_off;
+            const uint64_t evAddr = iova + plan.ev_off;
+            const uint64_t cmdAddr = iova + plan.cmd_off;
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CTX_CH_BASE, (uint32_t)chAddr);
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CTX_CH_BASE + 4u, (uint32_t)(chAddr >> 32));
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CTX_EV_BASE, (uint32_t)evAddr);
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CTX_EV_BASE + 4u, (uint32_t)(evAddr >> 32));
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CTX_CMD_BASE, (uint32_t)cmdAddr);
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CTX_CMD_BASE + 4u, (uint32_t)(cmdAddr >> 32));
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CTRL_BASE, 0u);
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CTRL_BASE + 4u, 0u);
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CTRL_LIMIT, 0xffffffffu);
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_CTRL_LIMIT + 4u, 0xfu);
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_DATA_BASE, 0u);
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_DATA_BASE + 4u, 0u);
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_DATA_LIMIT, 0xffffffffu);
+            mhiBarWrite((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_DATA_LIMIT + 4u, 0xfu);
+            const uint32_t erdb = mhiBarRead((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_ERDB);
+            if (erdb >= 0x100u && erdb < 0x10000u) {
+                const uint64_t wp0 = plan.ev_base[0] + plan.ev_bytes[0] - TB710FU_WIFI_MHI_ELEM_BYTES;
+                const uint64_t wp1 = plan.ev_base[1] + plan.ev_bytes[1] - TB710FU_WIFI_MHI_ELEM_BYTES;
+                mhiBarWrite((void *)gWifi.pci.bar, erdb, (uint32_t)wp0);
+                mhiBarWrite((void *)gWifi.pci.bar, erdb + 4u, (uint32_t)(wp0 >> 32));
+                mhiBarWrite((void *)gWifi.pci.bar, erdb + 8u, (uint32_t)wp1);
+                mhiBarWrite((void *)gWifi.pci.bar, erdb + 12u, (uint32_t)(wp1 >> 32));
             }
             phase = tb710fu_wifi_mhi_contexts_done(&gWifi.mhi);
         }
