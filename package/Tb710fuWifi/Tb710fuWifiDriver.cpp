@@ -47,7 +47,6 @@ char native_tb710fu_wifi_text[256];
 namespace {
 
 constexpr uint32_t kStageMax = 5;
-constexpr uint32_t kMhiBarOffset = TB710FU_WIFI_CHIP_MHI_BASE;
 constexpr uint32_t kMhiWaitMs = 20000;
 
 enum {
