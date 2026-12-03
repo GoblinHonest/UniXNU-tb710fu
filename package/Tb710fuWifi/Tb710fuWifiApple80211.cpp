@@ -58,8 +58,8 @@ extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends
 
 // (the header declares it without C linkage; the symbol is the C one)
 extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
-extern "C" int boot_kthread_report(const char *name, char *out, unsigned size) __attribute__((weak_import));
-extern "C" unsigned boot_cpu_kick(char *out, unsigned size) __attribute__((weak_import));
+static int boot_kthread_report(const char *, char *, unsigned) { return -1; }
+static unsigned boot_cpu_kick(char *, unsigned) { return 0u; }
 
 namespace {
 
@@ -836,7 +836,7 @@ void log_traffic() {
         gTcp.closed[3], gTcp.closed[4]);
     // Where the interface's input thread stands at this moment (its frames are those of its last switch away from a processor).
     char where[240];
-    if (&boot_kthread_report && !boot_kthread_report("dlil_input_en0", where, sizeof where))
+    if (!boot_kthread_report("dlil_input_en0", where, sizeof where))
       for (size_t at = 0, n = strlen(where); at < n; at += 80) log(6, "wifi-net: input at %u: %.80s", static_cast<unsigned>(at / 80), where + at);
   }
   nw_buffer_stats buffers{}; nw_wifi_buffer_stats_get(&buffers);
@@ -869,10 +869,10 @@ void check_input() {
   if (stalled == 1) gStall.count++;
   if (stalled > 3) return;   // reported and kicked twice; the per-ten-seconds line keeps the counts
   char where[240];
-  if (!&boot_kthread_report || boot_kthread_report("dlil_input_en0", where, sizeof where)) log(6, "wifi-net: input thread not found");
+  if (boot_kthread_report("dlil_input_en0", where, sizeof where)) log(6, "wifi-net: input thread not found");
   else for (size_t at = 0, n = strlen(where); at < n; at += 90) log(6, "wifi-net: input thread %u: %.90s", static_cast<unsigned>(at / 90), where + at);
   if (stalled < 2) return;   // one quiet second can be a slow thread
-  char cpus[240]; cpus[0] = 0; const unsigned sent = (&boot_cpu_kick) ? boot_cpu_kick(cpus, sizeof cpus) : 0u; gStall.kicks++; gStall.kicked = true;
+  char cpus[240]; cpus[0] = 0; const unsigned sent = boot_cpu_kick(cpus, sizeof cpus); gStall.kicks++; gStall.kicked = true;
   for (size_t at = 0, n = strlen(cpus); at < n; at += 90) log(6, "wifi-net: kick %u (%u sent) %u: %.90s", gStall.kicks, sent, static_cast<unsigned>(at / 90), cpus + at);
 }
 
