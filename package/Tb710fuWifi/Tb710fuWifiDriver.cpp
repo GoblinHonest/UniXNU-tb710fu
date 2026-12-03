@@ -426,8 +426,13 @@ int stage2(void)
         tb710fu_wifi_fw_release(&m3);
         return WIFI_ERR_MHI;
     }
+    /* ath12k WCN7850 (fbc_download=true): BHI SBL loads the first 512 KiB of amss.bin, then BHIe
+     * loads the full amss.bin. m3.bin is NOT a BHI SBL image (it is handed over via QMI later). */
+    const uint32_t sblBytes = amss.size < TB710FU_WIFI_FW_SEGMENT
+                                  ? (uint32_t)amss.size
+                                  : TB710FU_WIFI_FW_SEGMENT;
     DmaBlock mhiDma = {}, sblDma = {}, imageDma = {}, tableDma = {};
-    bool ok = dmaAlloc(plan.total_bytes, &mhiDma) && dmaAlloc((uint32_t)m3.size, &sblDma) &&
+    bool ok = dmaAlloc(plan.total_bytes, &mhiDma) && dmaAlloc(sblBytes, &sblDma) &&
               dmaAlloc((uint32_t)amss.size, &imageDma) && dmaAlloc(segments * (uint32_t)sizeof(Tb710fuWifiBhieEntry), &tableDma);
     if (!ok) {
         dmaFree(&mhiDma);
@@ -442,10 +447,13 @@ int stage2(void)
 
     /* Device addresses: with the SMMU off (or an identity bank) these are the physical addresses. */
     const uint64_t iova = mhiDma.pa;
-    memcpy(sblDma.va, m3.bytes, (size_t)m3.size);
+    memcpy(sblDma.va, amss.bytes, (size_t)sblBytes);
     memcpy(imageDma.va, amss.bytes, (size_t)amss.size);
-    cleanToPoc(sblDma.va, (size_t)m3.size);
+    cleanToPoc(sblDma.va, (size_t)sblBytes);
     cleanToPoc(imageDma.va, (size_t)amss.size);
+    printf("TB710FU Wifi: DMA mhi=%llx sbl=%llx(%u) img=%llx(%llu) tbl=%llx\n",
+           (unsigned long long)mhiDma.pa, (unsigned long long)sblDma.pa, (unsigned)sblBytes,
+           (unsigned long long)imageDma.pa, (unsigned long long)amss.size, (unsigned long long)tableDma.pa);
 
     if (!tb710fu_wifi_mhi_plan_make(iova, &plan) ||
         !tb710fu_wifi_mhi_contexts(mhiDma.va, plan.total_bytes, iova, 0, &plan)) {
@@ -506,7 +514,7 @@ int stage2(void)
         logText("MHI register layout unusable");
         return WIFI_ERR_MHI;
     }
-    uint32_t phase = tb710fu_wifi_mhi_begin(&gWifi.mhi, 0, sblDma.pa, (uint32_t)m3.size,
+    uint32_t phase = tb710fu_wifi_mhi_begin(&gWifi.mhi, 0, sblDma.pa, sblBytes,
                                             tableDma.pa, entries * (uint32_t)sizeof(Tb710fuWifiBhieEntry), 1);
     const uint64_t start = mach_absolute_time();
     for (unsigned elapsed = 0; elapsed < kMhiWaitMs; ++elapsed) {
@@ -544,10 +552,14 @@ int stage2(void)
     tb710fu_wifi_fw_release(&m3);
     if (phase != TB710FU_WIFI_MHI_DONE ||
         (gWifi.mhi.ee != TB710FU_WIFI_EE_AMSS && gWifi.mhi.ee != TB710FU_WIFI_EE_WFW)) {
-        printf("TB710FU Wifi: MHI diag phase=%u failed=%u ee=%u state=%u status=%08x bank=%u\n",
-               (unsigned)gWifi.mhi.phase, (unsigned)gWifi.mhi.failed_phase,
-               (unsigned)gWifi.mhi.ee, (unsigned)gWifi.mhi.state,
-               (unsigned)gWifi.mhi.last_status, (unsigned)smmuBank);
+        const uint32_t bhiStat = mhiBarRead((void *)gWifi.pci.bar, gWifi.mhi.bhi + TB710FU_WIFI_MHI_BHI_STATUS);
+        const uint32_t bhiErr = mhiBarRead((void *)gWifi.pci.bar, gWifi.mhi.bhi + TB710FU_WIFI_MHI_BHI_ERRCODE);
+        const uint32_t bhiEe = mhiBarRead((void *)gWifi.pci.bar, gWifi.mhi.bhi + TB710FU_WIFI_MHI_BHI_EXECENV);
+        const uint32_t mhiSt = mhiBarRead((void *)gWifi.pci.bar, TB710FU_WIFI_MHI_STATUS);
+        printf("TB710FU Wifi: MHI diag phase=%u failed=%u err=%u ee=%u/%08x state=%u status=%08x/%08x bhi_st=%08x bhi_err=%08x bank=%u\n",
+               (unsigned)gWifi.mhi.phase, (unsigned)gWifi.mhi.failed_phase, (unsigned)gWifi.mhi.error,
+               (unsigned)gWifi.mhi.ee, bhiEe, (unsigned)gWifi.mhi.state,
+               (unsigned)gWifi.mhi.last_status, mhiSt, bhiStat, bhiErr, (unsigned)smmuBank);
         dmaFree(&mhiDma);
         dmaFree(&sblDma);
         dmaFree(&imageDma);
