@@ -271,7 +271,11 @@ int smmuPreflight(uint32_t *bankOut)
         return -1;
     }
     volatile uint32_t *base = (volatile uint32_t *)map->getVirtualAddress();
+    printf("TB710FU Wifi: smmu map=%p base=%p\n", (void *)map, (void *)base);
+    IOSleep(30);
     const uint32_t scr0 = base[0];
+    printf("TB710FU Wifi: smmu scr0=%08x\n", scr0);
+    IOSleep(30);
     /* ARM SMMUv2 SCR0 bit 0 is CLIENTPD: 1 = bypass/off, 0 = translation enabled.
      * Previously inverted as !(scr0 & 1u), which skipped SMR/S2CR setup when scr0=0x002a0406
      * (translation ON) and caused an immediate SMMU fault / bootloop on the first BHI DMA read (v43). */
@@ -296,6 +300,8 @@ int smmuPreflight(uint32_t *bankOut)
         const uint32_t idr1 = smmuRead((void *)base, 0x024u);
         const unsigned groups = idr0 & 0xffu;
         const unsigned banks = idr1 & 0xffu;
+        printf("TB710FU Wifi: smmu idr0=%08x idr1=%08x groups=%u banks=%u\n", idr0, idr1, groups, banks);
+        IOSleep(30);
         bool picked = false;
         for (unsigned cand = (banks > 1u ? banks - 1u : 0u); cand >= 1u; --cand) {
             bool inUse = false;
@@ -309,6 +315,8 @@ int smmuPreflight(uint32_t *bankOut)
                 }
             }
             if (inUse) continue;
+            printf("TB710FU Wifi: smmu try plan cand=%u\n", cand);
+            IOSleep(30);
             if (tb710fu_wifi_smmu_plan(&io, TB710FU_WIFI_ENDPOINT_SID, cand, &plan) == TB710FU_WIFI_SMMU_OK) {
                 bank = cand;
                 picked = true;
@@ -321,6 +329,8 @@ int smmuPreflight(uint32_t *bankOut)
             return -1;
         }
     }
+    printf("TB710FU Wifi: smmu apply group=%u bank=%u reuse=%u\n", plan.group, plan.bank, plan.reuse);
+    IOSleep(30);
     if (!tb710fu_wifi_smmu_apply(&io, TB710FU_WIFI_ENDPOINT_SID, &plan)) {
         logText("apps-SMMU bypass write did not read back");
         map->release();

@@ -138,7 +138,8 @@ extern "C" {
 #define TB_QUP_SE_VERSION_2_5 0x0002u /* major 2, minor 5: sampling rate 16, not 32 */
 #define TB_UART_OVERSAMPLING 16u     /* UART_OVERSAMPLING / 2 for QUP >= 2.5 */
 #define TB_BYTES_PER_FIFO_WORD 4u
-#define TB_UART_BITS_PER_CHAR 10u    /* 8 data + start + stop; tty_get_char_size(CS8, 1 stop) */
+#define TB_UART_WORD_LEN 8u          /* CS8 data bits per word for SE_UART_TX/RX_WORD_LEN (qcom_geni_serial) */
+#define TB_UART_BITS_PER_CHAR 10u    /* 8 data + start + stop; tty_get_char_size(CS8, 1 stop) for RX_STALE_CNT */
 #define TB_UART_RX_STALE 160u        /* DEFAULT_BITS_PER_CHAR * STALE_TIMEOUT (10 * 16) */
 #define TB_UART_RX_WM 2u
 #define TB_UART_TX_WM 2u

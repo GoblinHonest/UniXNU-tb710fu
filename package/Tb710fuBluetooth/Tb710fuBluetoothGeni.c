@@ -170,8 +170,8 @@ int tb_bt_geni_config(TbBtGeni *geni)
     wr(g, TB_UART_LOOPBACK_CFG, 0u);
     wr(g, TB_UART_IO_MACRO_CTRL, rd(g, TB_UART_IO_MACRO_CTRL) & ~0xffffu);
     wr(g, TB_UART_RX_STALE_CNT, TB_UART_RX_STALE);
-    wr(g, TB_UART_TX_WORD_LEN, TB_UART_BITS_PER_CHAR);
-    wr(g, TB_UART_RX_WORD_LEN, TB_UART_BITS_PER_CHAR);
+    wr(g, TB_UART_TX_WORD_LEN, TB_UART_WORD_LEN);
+    wr(g, TB_UART_RX_WORD_LEN, TB_UART_WORD_LEN);
     wr(g, TB_UART_TX_STOP_BIT_LEN, TB_TX_STOP_BIT_LEN_1);
     wr(g, TB_UART_TX_PARITY_CFG, 0u);
     wr(g, TB_UART_RX_PARITY_CFG, 0u);
