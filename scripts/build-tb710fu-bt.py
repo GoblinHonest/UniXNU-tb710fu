@@ -33,7 +33,9 @@ TREE_WIFI = DEVICE / 'package/Tb710fuWifi'
 OUT = ROOT / 'build/tb710fu-bt'
 
 RECORD_C = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
+RECORD_BSD = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/crc32.o.json'
 RECORD_CPP = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+BSD_SOURCES = [PACKAGE / 'Tb710fuBtTty.c']
 C_SOURCES = [
     PACKAGE / 'Tb710fuBluetoothGeni.c',
     PACKAGE / 'Tb710fuBluetoothClock.c',
@@ -221,10 +223,11 @@ def main():
     if revision != lock['unixnu']['commit']:
         raise SystemExit('Framework revision differs from upstream.lock.json')
 
-    for record in (RECORD_C, RECORD_CPP):
+    for record in (RECORD_C, RECORD_BSD, RECORD_CPP):
         if not record.is_file():
             raise SystemExit(f'{record} missing; build the minimal XNU kernel first')
     c_record = json.loads(RECORD_C.read_text().strip().rstrip(','))
+    bsd_record = json.loads(RECORD_BSD.read_text().strip().rstrip(','))
     cpp_record = json.loads(RECORD_CPP.read_text().strip().rstrip(','))
 
     adapter = helper('tb710fu_ufs_adapter', device / 'scripts/build-tb710fu-ufs-adapter.py')
@@ -243,12 +246,13 @@ def main():
                 DEVICE / 'package/Tb710fuWifi',
                 DEVICE / 'package/Tb710fuUsbCdc']
 
-    for source in C_SOURCES:
+    for source in C_SOURCES + BSD_SOURCES:
         output = OUT / (source.stem + '.o')
-        # -mgeneral-regs-only: a C translation unit that reaches the vector registers is a kernel bug.
-        command = compile_command(c_record, source, output, includes, ['-mgeneral-regs-only'])
+        rec = bsd_record if source in BSD_SOURCES else c_record
+        extra = ['-mgeneral-regs-only', '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-implicit-fallthrough']
+        command = compile_command(rec, source, output, includes, extra)
         commands[source.name] = command
-        result = subprocess.run(command, cwd=c_record['directory'], text=True,
+        result = subprocess.run(command, cwd=rec['directory'], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (OUT / (source.stem + '.log')).write_text(result.stdout)
         if result.returncode:

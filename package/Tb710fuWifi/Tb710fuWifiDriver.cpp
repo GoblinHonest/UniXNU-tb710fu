@@ -25,6 +25,7 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
+#include <stdarg.h>
 #include <string.h>
 #include <sys/errno.h>
 #include <sys/kern_control.h>
@@ -43,6 +44,7 @@ extern "C" void tb710fu_wifi_net_start(void);
 extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6]);
 extern "C" void tb710fu_wifi_net_set_link(int up, uint64_t baud);
 extern "C" void tb710fu_wifi_net_rx(const uint8_t *eth, size_t len);
+extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
 extern "C" vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
@@ -1511,6 +1513,7 @@ int stageAth12k(uint32_t mode)
                    st.channels, (unsigned)gMsiCount, (unsigned)gMsiBits);
             if (mode >= 4) {
                 tb710fu_wifi_net_start_mac(st.mac);
+                sheng_wifi_net_start(st.mac);
                 native_tb710fu_wifi_stats[0] = 5;
             }
             const int arc = nw_wifi_control_attach(&gCtrlSession);
@@ -1657,4 +1660,25 @@ extern "C" void tb710fu_wifi_probe(void)
     }
     thread_deallocate(thread);
     printf("TB710FU Wifi: worker started, wifi=%u\n", mode);
+}
+
+extern "C" void native_wifi_logf(int level, const char *fmt, ...)
+{
+    if (level > 6) return;
+    char line[192];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(line, sizeof(line), fmt, args);
+    va_end(args);
+    printf("TB710FU Wifi[%d]: %s\n", level, line);
+}
+
+extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size)
+{
+    return pFwGet(name, data, size);
+}
+
+extern "C" void sheng_wifi_wake(void)
+{
+    /* wifiWorker polls every 1 ms when idle and yields when busy. */
 }

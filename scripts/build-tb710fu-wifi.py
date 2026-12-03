@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,7 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuWcnPmu.c')]
 BSD_SOURCES = [PACKAGE / 'Tb710fuWifiFirmware.c']
 CPP_SOURCES = [PACKAGE / name for name in (
-    'Tb710fuWifiPcie.cpp', 'Tb710fuWifiDriver.cpp', 'Tb710fuWifiNet.cpp')]
+    'Tb710fuWifiPcie.cpp', 'Tb710fuWifiDriver.cpp', 'Tb710fuWifiNet.cpp', 'Tb710fuWifiApple80211.cpp')]
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuWifiRegs.h', 'Tb710fuWifiBoard.h', 'Tb710fuWifiMhi.h', 'Tb710fuWifiManifest.h',
     'Tb710fuWifiProto.h', 'Tb710fuWifiFirmware.h', 'Tb710fuWifiPcie.h', 'Tb710fuWifiPcieTables.h',
@@ -107,8 +108,10 @@ def generate_slots(output):
         raise SystemExit(f'Missing Ethernet ABI fixture: {fixture}')
     abi = json.loads(fixture.read_text())
     slots = abi['slots']
+    iface_slots = abi['interface_slots']
     bindings = abi['bindings']
     diversities = ', '.join(f'{int(d, 16):#06x}' for _, d in slots)
+    iface_diversities = ', '.join(f'{int(d, 16):#06x}' for _, d in iface_slots)
     path = output / 'Tb710fuWifiSlots.h'
     path.write_text(
         '#pragma once\n'
@@ -119,8 +122,52 @@ def generate_slots(output):
         f'#define TB710FU_WIFI_INSTANCE_SIZE {int(abi["instance_size"], 16):#x}U\n'
         f'#define TB710FU_WIFI_SLOT_COUNT {len(slots)}U\n'
         f'static const uint16_t tb710fu_wifi_slot_diversity[{len(slots)}] = {{ {diversities} }};\n'
+        f'#define TB710FU_WIFI_IFACE_METACLASS_VA {int(bindings["__ZN19IOEthernetInterface10gMetaClassE"], 16):#x}ULL\n'
+        f'#define TB710FU_WIFI_IFACE_VTABLE_VA {int(abi["interface_vtable"], 16):#x}ULL\n'
+        f'#define TB710FU_WIFI_IFACE_C2_VA {int(bindings["__ZN19IOEthernetInterfaceC2EPK11OSMetaClass"], 16):#x}ULL\n'
+        f'#define TB710FU_WIFI_IFACE_INSTANCE_SIZE {int(abi["interface_instance_size"], 16):#x}U\n'
+        f'#define TB710FU_WIFI_IFACE_SLOT_COUNT {len(iface_slots)}U\n'
+        f'static const uint16_t tb710fu_wifi_iface_slot_diversity[{len(iface_slots)}] = {{ {iface_diversities} }};\n'
+        f'#define TB710FU_WIFI_SET_SUBTYPE_VA {int(bindings["__ZN18IONetworkInterface19setInterfaceSubTypeEj"], 16):#x}ULL\n'
+        f'#define TB710FU_WIFI_MED_CREATE_VA {int(bindings["__ZN15IONetworkMedium6mediumEjyjjPKc"], 16):#x}ULL\n'
+        f'#define TB710FU_WIFI_MED_ADD_VA {int(bindings["__ZN15IONetworkMedium9addMediumEP12OSDictionaryPKS_"], 16):#x}ULL\n'
+        f'#define TB710FU_WIFI_PUB_MED_VA {int(bindings["__ZN19IONetworkController23publishMediumDictionaryEPK12OSDictionary"], 16):#x}ULL\n'
     )
     return path
+
+
+def defer_constructor(obj, late, init):
+    data = bytearray(obj.read_bytes())
+    count = struct.unpack_from('<I', data, 16)[0]
+    symtab, renamed, offset = None, 0, 32
+    for _ in range(count):
+        command, size = struct.unpack_from('<II', data, offset)
+        if command == 0x19:
+            sections = struct.unpack_from('<I', data, offset + 64)[0]
+            for index in range(sections):
+                section = offset + 72 + index * 80
+                if data[section:section + 16].rstrip(b'\0') == b'__mod_init_func':
+                    data[section:section + 16] = b'__mod_deferred\0\0'
+                    flags = struct.unpack_from('<I', data, section + 64)[0]
+                    struct.pack_into('<I', data, section + 64, flags & ~0xff)
+                    renamed += 1
+        elif command == 0x2:
+            symtab = struct.unpack_from('<IIII', data, offset + 8)
+        offset += size
+    if not renamed:
+        raise SystemExit(f'{obj}: expected eager metaclass constructor section missing')
+    symoff, nsyms, stroff, _ = symtab
+    external = 0
+    for index in range(nsyms):
+        entry = symoff + index * 16
+        string, n_type = struct.unpack_from('<IB', data, entry)
+        name = bytes(data[stroff + string:]).split(b'\0', 1)[0]
+        if name == init.encode():
+            struct.pack_into('<B', data, entry + 4, n_type | 0x01)
+            external += 1
+    if not external:
+        raise SystemExit(f'{obj}: expected deferred constructor {init} missing from symbols')
+    late.write_bytes(bytes(data))
 
 
 def invalidate_link(digest):
@@ -314,8 +361,9 @@ def main():
         output = OUT / (source.stem + '.o')
         command = adapter.compile_command(cpp_record, source, output, includes, [])
         command = ['--target=' + TARGET if value.startswith('--target=') else value for value in command]
-        command += ['-Wno-unused-parameter', '-Wno-implicit-fallthrough',
-                    '-Wno-missing-designated-field-initializers']
+        command += ['-DXNU_TARGET_OS_OSX=1', '-Wno-unused-parameter', '-Wno-implicit-fallthrough',
+                    '-Wno-missing-designated-field-initializers', '-Wno-sign-compare',
+                    '-Wno-missing-field-initializers', '-Wno-unused-function']
         commands[source.name] = command
         result = subprocess.run(command, cwd=cpp_record['directory'], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -323,8 +371,14 @@ def main():
         if result.returncode:
             raise SystemExit(f'{source.name}:\nCMD: {" ".join(command)}\n'
                              f'RECORD: {cpp_record["arguments"]}\n{result.stdout[-6000:]}')
-        target.check_object(output.read_bytes(), source.name)
-        objects.append(output)
+        if source.name == 'Tb710fuWifiNet.cpp':
+            late = OUT / (source.stem + '.late.o')
+            defer_constructor(output, late, '__GLOBAL__sub_I_Tb710fuWifiNet.cpp')
+            target.check_object(late.read_bytes(), late.name)
+            objects.append(late)
+        else:
+            target.check_object(output.read_bytes(), source.name)
+            objects.append(output)
 
     ath12k_objs = build_ath12k(DEVICE / 'drivers/Ath12kWifi', OUT / 'ath12k', target)
     objects.extend(ath12k_objs)

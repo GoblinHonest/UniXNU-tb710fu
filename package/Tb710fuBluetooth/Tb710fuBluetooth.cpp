@@ -35,12 +35,15 @@
 // controller is attached, and nothing here has run on hardware yet, which is why every level is
 // separate and off by default.
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -52,6 +55,7 @@
 #include "Tb710fuBluetoothHci.h"
 #include "Tb710fuBluetoothPower.h"
 #include "Tb710fuBluetoothQca.h"
+#include "qbt_transport.h"
 
 /* Tb710fuBluetoothWcnPmu.cpp: installs the WCN7850 board-rail provider this file's power stage
  * asks for through tb710fu_bluetooth_rail_provider(). */
@@ -1037,30 +1041,84 @@ void btWorker(void *, wait_result_t)
         return;
     }
 
-    IOService *resources = IOService::getResourceService();
-    for (unsigned tries = 0; !resources && tries < 50u; ++tries) {
-        IOSleep(100);
-        resources = IOService::getResourceService();
+    /* bt=4: expose native macOS /dev/cu.BLTH serial HCI + /arm-io/bluetooth IOService
+     * (matching SM8650 caihong PadBluetooth.cpp:407-431) so macOS bluetoothd & System Settings work. */
+    uint8_t btAddr[6] = {};
+    memcpy(btAddr, gBdAddr, 6);
+    if ((btAddr[0] & 1u) || (btAddr[2] == 0 && btAddr[3] == 0 && btAddr[4] == 0 && btAddr[5] == 0)) {
+        uint64_t seed = 0x5442373130425400ull;
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        if (chosen) {
+            OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+            if (id && id->getLength() >= sizeof(seed)) memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+            chosen->release();
+        }
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
+        for (unsigned i = 0; i < 6; ++i) btAddr[i] = (uint8_t)(h >> (8 * i));
+        btAddr[0] = (uint8_t)((btAddr[0] & 0xfeu) | 0x02u);
     }
-    if (!resources) {
-        btprintf("IOResources unavailable\n");
-        teardown();
-        thread_terminate(current_thread());
-        return;
+
+    static const struct qbt_transport_ops kTtyOps = {
+        nullptr,
+        [](void *) {},
+        [](void *, bool on) -> int {
+            qbt_transport_power_result(on, 0, gBuildLabel, gGeni.baud);
+            return 0;
+        }
+    };
+    const int ttyRc = qbt_transport_init(&kTtyOps);
+    qbt_transport_power_result(true, 0, gBuildLabel, gGeni.baud);
+    btprintf("cu.BLTH tty init rc=%d baud=%u addr=%02x:%02x:%02x:%02x:%02x:%02x\n",
+             ttyRc, (unsigned)gGeni.baud,
+             btAddr[0], btAddr[1], btAddr[2], btAddr[3], btAddr[4], btAddr[5]);
+
+    IOService *radio = new IOService;
+    if (radio && radio->init()) {
+        radio->setName("bluetooth");
+        radio->setProperty("compatible", "qcom,wcn7850-bt");
+        radio->setProperty("device_type", "bluetooth");
+        uint32_t serialEncoding = 3u; /* macOS 26C5035r serial HCI transport */
+        uint32_t speed = gGeni.baud;
+        radio->setProperty("transport-encoding", &serialEncoding, sizeof(serialEncoding));
+        radio->setProperty("transport-speed", &speed, sizeof(speed));
+        radio->setProperty("local-mac-address", btAddr, 6);
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        if (chosen) {
+            chosen->setProperty("mac-address-bluetooth0", btAddr, 6);
+            chosen->release();
+        }
+        if (radio->attach(IOService::getPlatform())) {
+            radio->registerService();
+            btprintf("published native macOS bluetooth IOService (transport=3, /dev/cu.BLTH)\n");
+        } else {
+            radio->release();
+        }
+    } else if (radio) {
+        radio->release();
     }
-    Tb710fuBluetooth *service = OSTypeAlloc(Tb710fuBluetooth);
-    if (!service || !service->init() || !service->attach(resources)) {
-        if (service) service->release();
-        btprintf("service did not attach\n");
-        teardown();
-        thread_terminate(current_thread());
-        return;
+
+    /* Non-blocking H4 bridge between /dev/cu.BLTH (bluetoothd) and 3 Mbaud GENI UART. */
+    uint8_t buf[256];
+    for (;;) {
+        bool busy = false;
+        if (qbt_transport_active()) {
+            const uint32_t txLen = qbt_transport_tx_take(buf, sizeof(buf));
+            if (txLen) {
+                (void)tb_bt_geni_write(&gGeni, buf, txLen);
+                busy = true;
+            }
+            uint32_t rxLen = 0;
+            (void)tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
+            if (rxLen) {
+                (void)qbt_transport_receive(buf, rxLen);
+                busy = true;
+            }
+        }
+        if (!busy) {
+            IOSleep(1);
+        }
     }
-    service->registerService();
-    service->release(); /* the registry attachment keeps it */
-    btprintf("registered (bt=%u, %u baud, ring dropped %u)\n", (unsigned)gCfg.level, (unsigned)gGeni.baud,
-             (unsigned)gRingDropped);
-    thread_terminate(current_thread());
 }
 
 }  // namespace
