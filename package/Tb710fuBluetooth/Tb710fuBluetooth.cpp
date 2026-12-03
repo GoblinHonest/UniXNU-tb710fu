@@ -1010,6 +1010,8 @@ void btWorker(void *, wait_result_t)
         thread_terminate(current_thread());
         return;
     }
+    /* Wait 7s so USB CDC console is streaming and WCN7850 rails are settled before BT runs. */
+    IOSleep(7000);
     if (!bringUp()) {
         btprintf("bring-up stopped at %s\n", native_tb710fu_bt_text);
         if (native_tb710fu_bt_stats[0] > 0) native_tb710fu_bt_stats[0] = -(int32_t)gCfg.level;
