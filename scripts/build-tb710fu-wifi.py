@@ -240,6 +240,8 @@ def build_ath12k(module, out_dir, target):
         '_nw_wifi_irq_mode', '_nw_wifi_irq_pending', '_nw_wifi_wait_ms', '_nw_wifi_poll',
         '_nw_wifi_control_transport_set', '_nw_wifi_control_attach', '_nw_wifi_control_detach',
         '_nw_wifi_control_receive', '_nw_wifi_control_writable', '_nw_wifi_control_stats_get',
+        '_nw_control_begin', '_nw_control_decode', '_nw_control_put', '_nw_control_get',
+        '_nw_control_put_u32', '_nw_control_get_u32',
         '_nw_wifi_set_platform',
     }
     objs = [o for _, o, _ in jobs]
