@@ -334,7 +334,7 @@ int smmuPreflight(uint32_t *bankOut)
 }
 
 /* ---- stage 1 ---- */
-int stage1(void)
+int stage1(bool doChipPowerUp)
 {
     const uint64_t start = mach_absolute_time();
     printf("TB710FU Wifi: stage1 step %s\n", "pcie-power");
@@ -365,12 +365,16 @@ int stage1(void)
     if (!gWifi.pci.bar) {
         return WIFI_ERR_STAGE1;
     }
-    printf("TB710FU Wifi: stage1 step %s\n", "chip-power-up");
-    chipPowerUp(gWifi.pci.bar);
+    if (doChipPowerUp) {
+        printf("TB710FU Wifi: stage1 step %s\n", "chip-power-up");
+        chipPowerUp(gWifi.pci.bar);
+    }
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
     native_tb710fu_wifi_stats[12] = (int32_t)(ns / 1000000ull);
-    logText("stage 1: PCIe link up, endpoint 17cb:1107, BAR0 mapped, chip powered");
+    logText(doChipPowerUp
+                ? "stage 1: PCIe link up, endpoint 17cb:1107, BAR0 mapped, chip powered"
+                : "stage 1: PCIe link up, endpoint 17cb:1107, BAR0 mapped");
     return 0;
 }
 
@@ -762,7 +766,11 @@ void *arenaAlloc(size_t n, uint64_t *bus)
         if (gArena.used > gArena.peak) {
             gArena.peak = gArena.used;
         }
-        bzero(p, n);
+        /* Avoid bzero/dc zva on Normal-NC (kIOMapWriteCombineCache) memory. */
+        volatile uint64_t *z = reinterpret_cast<volatile uint64_t *>(p);
+        for (size_t k = 0; k < n / 8u; ++k) {
+            z[k] = 0;
+        }
         __asm__ volatile("dsb sy" ::: "memory");
         if (bus) {
             *bus = gArena.iova + start;
@@ -1078,19 +1086,28 @@ void onRx(const uint8_t *eth, size_t len)
 
 int stageAth12k(uint32_t mode)
 {
+    printf("TB710FU Wifi: stageAth12k step smmu\n");
+    IOSleep(15);
     uint32_t smmuBank = 0;
     if (smmuPreflight(&smmuBank)) {
         return WIFI_ERR_SMMU;
     }
     native_tb710fu_wifi_stats[11] = (int32_t)smmuBank;
+    printf("TB710FU Wifi: stageAth12k step arena\n");
+    IOSleep(15);
     if (!arenaInit()) {
         logText("DMA arena allocation failed");
         return WIFI_ERR_DMA;
     }
+    printf("TB710FU Wifi: stageAth12k step caps\n");
+    IOSleep(15);
     if (!findPciCaps()) {
         logText("PCIe/MSI capabilities not found");
         return WIFI_ERR_MHI;
     }
+    printf("TB710FU Wifi: stageAth12k step imsi pcieCap=0x%x msiCap=0x%x bar=%p size=0x%x\n",
+           gPcieCap, gMsiCap, (void *)gWifi.pci.bar, (unsigned)gWifi.pci.bar0_size);
+    IOSleep(15);
     /* Configure DesignWare iMSI receiver on PCIe0 root port to capture endpoint MSI writes to page 0. */
     if (gWifi.pci.dbi) {
         gWifi.pci.dbi[kDbiMsiAddrLo >> 2] = (uint32_t)gArena.iova;
@@ -1099,6 +1116,8 @@ int stageAth12k(uint32_t mode)
         gWifi.pci.dbi[kDbiMsiEnable0 >> 2] = 0xffffffffu;
         __asm__ volatile("dsb sy" ::: "memory");
     }
+    printf("TB710FU Wifi: stageAth12k step nw_wifi_start\n");
+    IOSleep(15);
 
     static const struct lx_platform plat = {
         pNow, pSleep, pPoll, pLog, pHalt, hAlloc, hFree,
@@ -1178,7 +1197,7 @@ void wifiWorker(void *, wait_result_t)
         return;
     }
     gWifi.started = 1;
-    int error = stage1();
+    int error = stage1(mode < 3);
     if (error) {
         native_tb710fu_wifi_stats[1] = (int32_t)error;
         printf("TB710FU Wifi: stage 1 failed (%d)\n", error);
