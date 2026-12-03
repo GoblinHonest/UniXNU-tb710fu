@@ -110,6 +110,11 @@ struct tb710fu_cdc_xnu {
 };
 
 static struct tb710fu_cdc_xnu gCdc;
+
+vm_offset_t tb710fu_cdc_smmu_va(void)
+{
+    return gCdc.smmu;
+}
 static unsigned gAttempted;
 static unsigned gSleepChannel;
 static IOLock *gCdcTcsLock;

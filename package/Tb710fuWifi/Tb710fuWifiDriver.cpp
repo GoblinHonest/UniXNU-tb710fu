@@ -40,6 +40,8 @@ extern "C" void tb710fu_wifi_net_set_link(int up, uint64_t baud);
 extern "C" void tb710fu_wifi_net_rx(const uint8_t *eth, size_t len);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
+extern "C" vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 /* Same public layout as the other TB710FU drivers, so the merge only adds a weak call. */
 extern "C" volatile int32_t native_tb710fu_wifi_stats[16];
@@ -234,16 +236,21 @@ void mhiBarWrite(void *ctx, uint32_t reg, uint32_t value)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-/* ---- apps-SMMU preflight ---- */
+/* ---- apps-SMMU preflight ----
+ * Force strict single 32-bit ldr/str instructions so clang -O2 can never pair SMR reads into
+ * 64-bit ldp bursts (Qualcomm SM8650 apps_smmu rejects non-32-bit accesses with SLVERR / ESR 0x96000010). */
 uint32_t smmuRead(void *ctx, uint32_t offset)
 {
-    return ((volatile uint32_t *)ctx)[offset >> 2];
+    uint32_t v = 0;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ctx) + offset;
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
+    return v;
 }
 
 void smmuWrite(void *ctx, uint32_t offset, uint32_t value)
 {
-    ((volatile uint32_t *)ctx)[offset >> 2] = value;
-    __asm__ volatile("dsb sy" ::: "memory");
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ctx) + offset;
+    __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(value), "r"(addr) : "memory");
 }
 
 void smmuBarrier(void *)
@@ -662,61 +669,6 @@ volatile uint32_t gMsiCount;
 volatile uint32_t gMsiBits;
 volatile bool gAth12kActive;
 
-bool arenaInit(void)
-{
-    static const size_t kSizes[] = { 32u << 20, 24u << 20, 16u << 20 };
-    for (size_t s = 0; s < sizeof(kSizes) / sizeof(kSizes[0]); ++s) {
-        const size_t bytes = kSizes[s];
-        IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task,
-            (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous |
-                (IOOptionBits)kIOMapWriteCombineCache,
-            bytes, 0xfffffffffffff000ull);
-        if (!buf) {
-            continue;
-        }
-        if (buf->prepare() != kIOReturnSuccess) {
-            buf->release();
-            continue;
-        }
-        uint8_t *va = static_cast<uint8_t *>(buf->getBytesNoCopy());
-        IOByteCount segLen = 0;
-        const uint64_t pa = buf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
-        if (!va || !pa || segLen < bytes) {
-            buf->complete();
-            buf->release();
-            continue;
-        }
-        auto *blocks = static_cast<WifiArena::Block *>(IOMallocData(kArenaBlocks * sizeof(WifiArena::Block)));
-        if (!blocks) {
-            buf->complete();
-            buf->release();
-            return false;
-        }
-        gArena.buffer = buf;
-        gArena.wcMap = nullptr;
-        gArena.va = va;
-        gArena.iova = pa;
-        gArena.bytes = bytes;
-        gArena.blocks = blocks;
-        gArena.blocks[0] = { 4096u, (uint32_t)(bytes - 4096u), false }; /* page 0 = iMSI sink */
-        gArena.count = 1;
-        gArena.used = 4096u;
-        gArena.peak = 4096u;
-        gArena.failures = 0;
-        /* Zero page 0 (iMSI sink) and flush caches cleanly. */
-        volatile uint64_t *z0 = reinterpret_cast<volatile uint64_t *>(va);
-        for (size_t k = 0; k < 4096u / 8u; ++k) {
-            z0[k] = 0;
-        }
-        cleanToPoc(va, bytes);
-        printf("TB710FU Wifi: DMA arena %u MiB pa=%llx va=%p\n",
-               (unsigned)(bytes >> 20), (unsigned long long)pa, (void *)gArena.va);
-        return true;
-    }
-    return false;
-}
-
 void *arenaAlloc(size_t n, uint64_t *bus)
 {
     if (!gArena.va || !n) {
@@ -1093,26 +1045,198 @@ void onRx(const uint8_t *eth, size_t len)
     tb710fu_wifi_net_rx(eth, len);
 }
 
+constexpr uint32_t kWifiIovaBase = 0x98000000u;
+constexpr size_t kWifiArenaBytes = 64u << 20;
+
+bool setupSmmuArena32(uint32_t *bankOut)
+{
+    *bankOut = 0;
+    uintptr_t smmuVa = (tb710fu_cdc_smmu_va) ? (uintptr_t)tb710fu_cdc_smmu_va() : 0;
+    if (!smmuVa) {
+        smmuVa = (uintptr_t)ml_io_map(TB710FU_WIFI_SMMU_BASE, TB710FU_WIFI_SMMU_BYTES);
+    }
+    if (!smmuVa) {
+        printf("TB710FU Wifi: smmu map failed\n");
+        return false;
+    }
+    void *ctx = reinterpret_cast<void *>(smmuVa);
+    const uint32_t scr0 = smmuRead(ctx, 0x000u);
+    const uint32_t idr0 = smmuRead(ctx, 0x020u);
+    const uint32_t idr1 = smmuRead(ctx, 0x024u);
+    const uint32_t idr2 = smmuRead(ctx, 0x028u);
+    const unsigned groups = (idr0 & 0xffu) < 128u ? (idr0 & 0xffu) : 128u;
+    const unsigned banks = idr1 & 0xffu;
+    const unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+    const uint32_t ps = (idr2 >> 4) & 0xfu;
+    printf("TB710FU Wifi: smmu va=%p scr0=%08x groups=%u banks=%u pages=%u ps=%u\n",
+           ctx, scr0, groups, banks, pages, ps);
+    IOSleep(30);
+    if ((scr0 & 1u) || !groups || !banks || ps > 5u || (pages + banks) * 4096u > TB710FU_WIFI_SMMU_BYTES) {
+        return false;
+    }
+
+    /* Find a free SMR group (or reuse an existing 0x1401 group) and a free context bank (scanning down). */
+    unsigned freeGroup = groups;
+    bool reuseGroup = false;
+    bool bankUsed[128] = {};
+    for (unsigned g = 0; g < groups; ++g) {
+        const uint32_t smr = smmuRead(ctx, 0x800u + 4u * g);
+        if (!(smr & (1u << 31))) {
+            if (freeGroup == groups) {
+                freeGroup = g;
+            }
+            continue;
+        }
+        const uint32_t s2cr = smmuRead(ctx, 0xc00u + 4u * g);
+        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) < 128u) {
+            bankUsed[s2cr & 0xffu] = true;
+        }
+        if ((smr & 0x7fffffffu) == TB710FU_WIFI_ENDPOINT_SID) {
+            freeGroup = g;
+            reuseGroup = true;
+        }
+    }
+    if (freeGroup >= groups) {
+        printf("TB710FU Wifi: smmu no free SMR group\n");
+        return false;
+    }
+    unsigned bank = 0;
+    for (unsigned cand = (banks > 1u ? banks - 1u : 0u); cand >= 1u; --cand) {
+        if (cand == 4u || bankUsed[cand]) {
+            continue;
+        }
+        const uint32_t sctlr = smmuRead(ctx, (pages + cand) * 4096u);
+        if (sctlr & 1u) {
+            continue;
+        }
+        bank = cand;
+        break;
+    }
+    if (!bank) {
+        printf("TB710FU Wifi: smmu no free context bank\n");
+        return false;
+    }
+
+    /* Allocate 3-level ARMv8 4 KiB page tables + 64 MiB Normal-NC (non-contiguous) DMA arena
+     * mapped at 32-bit IOVA 0x98000000..0x9bffffff (matching SM8650 caihong PadWifiDma.inc). */
+    constexpr unsigned kLeaves = (unsigned)(kWifiArenaBytes >> 21);
+    constexpr size_t kTableBytes = (2u + kLeaves) * 4096u;
+    const IOOptionBits baseOpts = (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryMapperNone;
+    IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, baseOpts, kTableBytes, 16384u);
+    IOBufferMemoryDescriptor *arena = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, baseOpts | (IOOptionBits)kIOMapWriteCombineCache, kWifiArenaBytes, 16384u);
+    if (!tables || !arena || tables->prepare() != kIOReturnSuccess || arena->prepare() != kIOReturnSuccess) {
+        printf("TB710FU Wifi: smmu tables/arena alloc failed\n");
+        if (tables) tables->release();
+        if (arena) arena->release();
+        return false;
+    }
+    auto *words = static_cast<uint64_t *>(tables->getBytesNoCopy());
+    uint8_t *arenaVa = static_cast<uint8_t *>(arena->getBytesNoCopy());
+    if (!words || !arenaVa) {
+        return false;
+    }
+    bzero(words, kTableBytes);
+    uint64_t root = 0;
+    for (unsigned i = 0; i < 2u + kLeaves; ++i) {
+        IOByteCount len = 0;
+        const uint64_t pa = tables->getPhysicalSegment(i * 4096u, &len, kIOMemoryMapperNone);
+        if (!pa || pa >= (1ull << 36) || (pa & 4095u) || len < 4096u) {
+            printf("TB710FU Wifi: smmu table page %u invalid pa=%llx len=%llu\n",
+                   i, (unsigned long long)pa, (unsigned long long)len);
+            return false;
+        }
+        if (i == 0u) {
+            root = pa;
+        } else if (i == 1u) {
+            words[kWifiIovaBase >> 30] = pa | 3ull;
+        } else {
+            words[512u + ((kWifiIovaBase >> 21) & 511u) + (i - 2u)] = pa | 3ull;
+        }
+    }
+    for (size_t at = 0; at < kWifiArenaBytes;) {
+        IOByteCount len = 0;
+        const uint64_t pa = arena->getPhysicalSegment(at, &len, kIOMemoryMapperNone);
+        if (!pa || pa >= (1ull << 36) || (pa & 4095u) || !len || (len & 4095u) ||
+            len > kWifiArenaBytes - at) {
+            printf("TB710FU Wifi: smmu arena page off=%zx invalid pa=%llx len=%llu\n",
+                   at, (unsigned long long)pa, (unsigned long long)len);
+            return false;
+        }
+        for (size_t j = 0; j < (size_t)len; j += 4096u) {
+            words[1024u + ((at + j) >> 12)] = (pa + j) | (3ull << 53) | (1ull << 10) | (1ull << 6) | 3ull;
+        }
+        at += (size_t)len;
+    }
+    volatile uint64_t *z0 = reinterpret_cast<volatile uint64_t *>(arenaVa);
+    for (size_t k = 0; k < 4096u / 8u; ++k) {
+        z0[k] = 0;
+    }
+    cleanToPoc(words, kTableBytes);
+
+    /* Program Stage-1 4 KiB context bank and bind SID 0x1401. */
+    const uint32_t cb = (pages + bank) * 4096u;
+    smmuWrite(ctx, cb + 0x00u, 0u);
+    smmuWrite(ctx, 0x1800u + 4u * bank, 1u);       /* CBA2R: VA64 */
+    smmuWrite(ctx, 0x1000u + 4u * bank, 0x10000u); /* CBAR: Stage-1 with Stage-2 bypass */
+    smmuWrite(ctx, cb + 0x10u, ps | (7u << 15));   /* TCR2 */
+    smmuWrite(ctx, cb + 0x20u, (uint32_t)root);
+    smmuWrite(ctx, cb + 0x24u, (uint32_t)(root >> 32));
+    smmuWrite(ctx, cb + 0x30u, 32u | (1u << 23));  /* TCR: T0SZ=32 (4 GiB), EPD1=1 */
+    smmuWrite(ctx, cb + 0x38u, 0x44u);             /* MAIR0: Attr0 = Normal-NC */
+    smmuWrite(ctx, cb + 0x618u, 0u);               /* TLBIALL */
+    smmuWrite(ctx, cb + 0x7f0u, 0u);               /* TLBSYNC */
+    for (unsigned i = 0; i < 1000u && (smmuRead(ctx, cb + 0x7f4u) & 1u); ++i) {
+        IODelay(1);
+    }
+    smmuWrite(ctx, cb + 0x00u, 0x61u);             /* SCTLR: M=1 | CFIE=1 | CFRE=1 */
+    __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+    smmuWrite(ctx, 0xc00u + 4u * freeGroup, bank); /* S2CR: translate via bank */
+    smmuWrite(ctx, 0x800u + 4u * freeGroup, (1u << 31) | TB710FU_WIFI_ENDPOINT_SID);
+
+    auto *blocks = static_cast<WifiArena::Block *>(IOMallocData(kArenaBlocks * sizeof(WifiArena::Block)));
+    if (!blocks) {
+        return false;
+    }
+    gArena.buffer = arena;
+    gArena.wcMap = nullptr;
+    gArena.va = arenaVa;
+    gArena.iova = kWifiIovaBase;
+    gArena.bytes = kWifiArenaBytes;
+    gArena.blocks = blocks;
+    gArena.blocks[0] = { 4096u, (uint32_t)(kWifiArenaBytes - 4096u), false };
+    gArena.count = 1;
+    gArena.used = 4096u;
+    gArena.peak = 4096u;
+    gArena.failures = 0;
+    *bankOut = bank;
+    printf("TB710FU Wifi: SMMU Stage-1 64 MiB OK group=%u(reuse=%u) bank=%u iova=0x%08x root=%llx sctlr=%08x\n",
+           freeGroup, (unsigned)reuseGroup, bank, kWifiIovaBase,
+           (unsigned long long)root, smmuRead(ctx, cb + 0x00u));
+    return true;
+}
+
 int stageAth12k(uint32_t mode)
 {
     /* Wait 6 s so USB CDC (COM5) is always enumerated and streaming live logs before
      * Ath12kWifi touches SMMU/DBI/BAR0. */
     printf("TB710FU Wifi: stageAth12k waiting 6s for CDC console\n");
     IOSleep(6000);
-    printf("TB710FU Wifi: stageAth12k step smmu (bar=%p cfg=%p dbi=%p)\n",
+    printf("TB710FU Wifi: stageAth12k step smmu+arena (bar=%p cfg=%p dbi=%p)\n",
            (void *)gWifi.pci.bar, (void *)gWifi.pci.cfg, (void *)gWifi.pci.dbi);
     IOSleep(50);
+    /* Clear PCI Bus Master while programming apps_smmu (matching SM8650 caihong PadWifiDma.inc). */
+    const uint32_t cmdBefore = tb710fu_wifi_pcie_cfg_read(&gWifi.pci, TB710FU_WIFI_PCI_COMMAND);
+    tb710fu_wifi_pcie_cfg_write(&gWifi.pci, TB710FU_WIFI_PCI_COMMAND, cmdBefore & ~TB710FU_WIFI_PCI_COMMAND_BUS_MASTER);
     uint32_t smmuBank = 0;
-    if (smmuPreflight(&smmuBank)) {
+    if (!setupSmmuArena32(&smmuBank)) {
+        logText("SMMU Stage-1 64 MiB setup failed");
         return WIFI_ERR_SMMU;
     }
     native_tb710fu_wifi_stats[11] = (int32_t)smmuBank;
-    printf("TB710FU Wifi: stageAth12k step arena\n");
-    IOSleep(50);
-    if (!arenaInit()) {
-        logText("DMA arena allocation failed");
-        return WIFI_ERR_DMA;
-    }
+    tb710fu_wifi_pcie_cfg_write(&gWifi.pci, TB710FU_WIFI_PCI_COMMAND,
+                                cmdBefore | TB710FU_WIFI_PCI_COMMAND_MEM_EN | TB710FU_WIFI_PCI_COMMAND_BUS_MASTER);
     printf("TB710FU Wifi: stageAth12k step caps\n");
     IOSleep(50);
     if (!findPciCaps()) {
