@@ -164,13 +164,14 @@ constexpr unsigned kSlotSetMulticastList  = 365;
 constexpr unsigned kSlotSetPromiscMode    = 366;
 
 /* IOEthernetInterface slots (26C5035r net-ether-26C5035r.json). */
-constexpr unsigned kIfaceSlotGetMetaClass = 7;
+constexpr unsigned kIfaceSlotGetMetaClass  = 7;
 constexpr unsigned kIfaceSlotNewUserClient = 245;
+constexpr unsigned kIfaceSlotInit          = 273;
 constexpr unsigned kIfaceSlotGetNamePrefix = 282;
 constexpr unsigned kIfaceSlotGetUnitNumber = 289;
-constexpr unsigned kIfaceSlotPerformCmd   = 306;
-constexpr unsigned kIfaceSlotGetIfnet     = 307;
-constexpr unsigned kIfaceSlotAttachDLL    = 314;
+constexpr unsigned kIfaceSlotPerformCmd    = 306;
+constexpr unsigned kIfaceSlotGetIfnet      = 307;
+constexpr unsigned kIfaceSlotAttachDLL     = 314;
 
 constexpr uint32_t kIONetworkFeatureNoBSDWait = 0x00000001u;
 constexpr uint32_t kIONetworkLinkValid        = 0x00000001u;
@@ -364,7 +365,7 @@ IOReturn iface_attachToDataLinkLayer(void *self, IOOptionBits options, void *par
     return result;
 }
 
-void *wifi_createInterface(void *)
+void *wifi_createInterface(void *self)
 {
     Tb710fuWifiIfaceObj *iface = (Tb710fuWifiIfaceObj *)OSObject::operator new(sizeof(Tb710fuWifiIfaceObj));
     if (!iface) return nullptr;
@@ -375,6 +376,11 @@ void *wifi_createInterface(void *)
         (void *)gAdoptedIfaceVtable, ptrauth_key_cxx_vtable_pointer,
         ptrauth_blend_discriminator((void *)iface, kMetaClassBaseDiversity));
     memcpy(iface, &signedVptr, sizeof(signedVptr));
+    typedef bool (*IfaceInitFn)(void *, void *);
+    if (!ifaceSlot<IfaceInitFn>(kIfaceSlotInit)(iface, self)) {
+        reinterpret_cast<OSObject *>(iface)->release();
+        return nullptr;
+    }
     return iface;
 }
 
@@ -461,7 +467,8 @@ bool wifi_start(void *self, IOService *provider)
         kIOMediumIEEE80211Auto, 1000000000ULL, 0, 0, nullptr);
     if (media && auto1g && familyFunc<MedAddFn>(TB710FU_WIFI_MED_ADD_VA)(media, auto1g) &&
         familyFunc<PubMedFn>(TB710FU_WIFI_PUB_MED_VA)(self, media)) {
-        obj->medium = auto1g; /* retained via media dictionary */
+        auto1g->retain();
+        obj->medium = auto1g;
     }
     OSSafeReleaseNULL(auto1g);
     OSSafeReleaseNULL(media);
