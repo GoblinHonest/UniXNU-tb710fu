@@ -1,27 +1,25 @@
-# TB710FU Clean-Room `dev` Status
+# TB710FU Clean-Room Status
 
 > Authoritative compact status (hard limit: <= 80 lines; enforced by `.githooks/pre-commit`).
-> Mainline (`main`): `1ec0f48` (hardware-verified Stage 4B v6c full macOS 27.3 Desktop).
-> Historical archive: tag `archive/codex-dirty-cb03cb2` (`cb03cb2`, read-only).
+> Mainline (`main`) & `dev` synced at hardware-verified **v61** (`47271591537` / `807f408`).
 
 ## Current Gate
 
-- **Mainline (`main`)**: **HARDWARE VERIFIED — FULL MACOS 27.3 DESKTOP** (commit `1ec0f48`, native `46742604882`, strict prelink `46745335519`, auto-login Data `46738687177`, L3 `NativeMetal@60f4f9f` `46691036600`)
-- **Active Branch (`dev`)**: Touch (NT36532 SPI + GCC QUP1 SE4 clock vote + 108-byte point reports + Desktop Absolute Pointer), Dual SY7758 Backlight PM (`i2c6`/`i2c2` @ `0x2e`) + Power-Button Sleep/Wake, Notch-Free ADT, and rewritten `README.md`
-- **L0 / L1 / L2 / L3**: L0 PASS (`manifests/baseline.lock.json`), L1 HARDWARE VERIFIED (`dev-gate1-clean-boot`), L2/L3 HARDWARE VERIFIED (zero Turnip/`metal2vulkan`/legacy GPU)
+- **Mainline (`main`) & `dev`**: **HARDWARE VERIFIED — FULL MACOS 27.3 120 Hz DESKTOP + NATIVE WI-FI 7 + NATIVE BLUETOOTH + TOUCH + VIRTUAL KEYBOARD**
+- **Verified Kernel**: Run `47271591537` (`807f408`, strict prelink `kernel.macho` `143,441,920` B, sha256 `5830d5c3...`), auto-login Data `46738687177` (`data.dbr` `21,848,208` B), L3 `NativeMetal@60f4f9f`.
+- **Verified Runtime Assets (`assets/verified/`)**:
+  - `v55-nativemetal-touch-wifi-bt.gpuaddon` (`28,995,528` B, 21 entries, sha256 `6e205919...`)
+  - `v55-nativemetal-touch-wifi.trustcache` (`451,420` B, 6 modules, sha256 `da96cb59...`)
+- **Canonical Boot-Args (`board.toml`)**: 989 B validated (`vsync=120`, `fb-gamma=2`, `tb710fu-dpu-scanout=1`, `dpu-scanout=2`, `gpu-power=9`, `gpu-metal=1`, `adsp=2`, `battery=1`, `tb710fu-cpufreq=4`, `tb710fu-touch=3`, `tb710fu-keys=1`, `tb710fu-backlight=1`, `wifi=5`, `bt=4`).
 
-## Stage 4B v6c Hardware Verification Evidence (`main@1ec0f48`)
+## Hardware-Verified Milestones (`v54`–`v61`)
 
-- **Artifacts**: Native Run `46742604882`, strict prelink Run `46745335519` (`kernel.macho` `143,114,240` B `e319fbf2...`, LZMA `24,238,624` B), auto-login Data seed Run `46738687177` (`data.dbr` `21,848,208` B `a42166a6...`, admin `tb710fu`), L3 `NativeMetal@60f4f9f` Run `46691036600` (CDHash `1934401776a5cea8f50387bef2a64ce48511c587`).
-- **Desktop Userspace Verified**: Auto-login straight into macOS 27.3 Desktop (`COM5 @ 19.5s`, `WindowServer`, `Dock`, `Finder`, `ControlCenter`, `WallpaperAerials`, `StartupDiskWidget`, 22 Metal clients). `120x75` `frame read` confirmed full colorful Golden Gate sunset aerial wallpaper, colorful Dock, translucent widgets, menu bar + battery icon (`non_gray_12=5206`, `max_chroma=255`, `src == dst` `0/75` mismatched rows).
-- **Critical Fixes Kept**: Dropped `text-fixup0` (avoiding 4 KiB vs 16 KiB `decmpfs` `error 94` / SIGBUS), kept `fb-gamma=2` (`1.47 ms` NEON copy, `bgra=638 half=0 refused=0`), CPU EPSS DVFS `tb710fu-cpufreq=4` (`d0=2265 d1=2956 d2=3302 d3=2956 L3=2035 MHz`), Adreno 750 `stage=9/9 live=1 faults=g:0/gmu:0/gpu:0` DCVS `903 MHz`, Battery `39% 3817 mV`.
+1. **120 Hz Zero-Copy 4-Pipe DPU Direct Scanout**: `vsync=120` with `VIG0..3` (`copy=0`, `misses=0`, notch-free ADT) + Adreno 750 `NativeMetal@60f4f9f` (`stage=9/9`, DCVS `903 MHz`).
+2. **Wi-Fi 7 (WCN7850 `17cb:1107`, `wifi=5`)**: SM8650 Stage-1 SMMU + MHI/QRTR/QMI/ath12k + `org.unixnu.wifi.control` (`unixnu-wpa_supplicant`) + native `IO80211Controller` (`en1`, `IFNET_SUBFAMILY_WIFI`, `Apple80211` UserClient); connected via macOS Control Center / System Settings (>1.05 GB transferred, zero drops).
+3. **Bluetooth (WCN7850 QUP2 SE6, `bt=4`)**: 3 Mbaud <1 s firmware load (`hmtbtfw20.tlv` + `hmtnv20.bin`, `BTFW.HAMILTON.2.0.1-00442-PATCHZ-1`), QCA IBS (`0xFE/0xFD/0xFC`), Apple/Broadcom VSC shim (`0xFC79`/`0xFC5A`/`0x0C5A`/`0x0C5B` + LE `oat`), programmed unicast `BD_ADDR`, `/dev/cu.BLTH` + native `bluetooth` IOService; `BlueTool` + `bluetoothd` online and working via macOS Control Center / System Settings.
+4. **Touch, Keys, Backlight PM & Virtual Keyboard**: NT36532 SPI touch (`tb710fu-touch=3`), SPMI keys (`tb710fu-keys=1`), dual SY7758 backlight PM (`tb710fu-backlight=1`), and `TB710FU Keyboard` virtual USB HID keyboard (`type <text>` via COM5).
+5. **Battery & CPU DVFS**: ADSP PAS/GLINK `IOPMPowerSource` battery telemetry + EPSS/L3 frequency scaling (`tb710fu-cpufreq=4`).
 
-## Active `dev` Changes (Pending Hardware Verification on Stage 4B v7)
+## Next on `dev`
 
-1. **NT36532 Touchscreen Fix (`package/Tb710fuInput/`)**: Added `IOLock`-protected SM8650 GCC QUP1 wrapper + SE4 clock voting (`0x152008` + CBCR polling) before GENI MMIO (fixing v6d pre-COM5 unclocked SE4 bus abort); ported verified GENI SPI polling fixes and 108-byte NT36532 point-report decoder (`tb710fu_nvt_decode_points`); added `kUSBContainerID`/`displayUUID` display binding and Desktop Absolute Pointer (`0x01/0x02`) alongside Digitizer (`0x0D/0x04`); 368/368 host checks pass.
-2. **Dual SY7758 Backlight PM & Power-Button Sleep/Wake**: Added `GeniI2c.{c,h}`, `Tb710fuBacklightCore.{c,h}`, and `Tb710fuBacklightPm.cpp` driving SY7758 master (`i2c6 @ 0xa98000`) + slave (`i2c2 @ 0xa88000`) at `0x2e` with QUP1 SE6/SE2 clock votes; hooked `NativeLegacyDisplay::setPowerState` and `applyStateRequest` plus Power-key short-press sleep/wake and touch-to-wake; added COM5 `bl` and `input` commands.
-3. **Fake Top-Center Notch Removal**: ADT packager strips `/product` keys `partially-occluded-display`, `has-round-cornered-mac-display`, `oled-display`, `supports-burnin-mitigation`.
-
-## Next Action
-
-- Build native kernel + strict prelink on `dev`, package Stage 4B v7 (touch=3 + backlight=1 + notch-stripped ADT), flash to EDL COM3, and hardware-verify Desktop, touch tap/drag, power-button screen-off/wake, and notch removal.
+- Audio (CoreAudio HAL / speaker output), camera sensors, and power/suspend refinements.

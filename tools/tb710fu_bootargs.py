@@ -22,7 +22,7 @@ REQUIRED_DESKTOP_ARGS = (
     "interrupt-masked-debug-mode=0",
     "tb710fu-gop=1",
     "tb710fu-gop-settle=20000",
-    "vsync=60",
+    "vsync=120",
     "vsync-fixed=1",
     "fb-gamma=2",
     "gpu-power=9",
@@ -36,6 +36,10 @@ REQUIRED_DESKTOP_ARGS = (
     "tb710fu-touch=3",
     "tb710fu-keys=1",
     "tb710fu-backlight=1",
+    "tb710fu-dpu-scanout=1",
+    "dpu-scanout=2",
+    "wifi=5",
+    "bt=4",
 )
 
 FORBIDDEN_ARGS = (

@@ -158,7 +158,7 @@ kernel_args = [
   "offline-legacy-phase=4",
   "offline-legacy-register=1",
   "offline-legacy-cpu-present=1",
-  "vsync=60",
+  "vsync=120",
   "vsync-fixed=1",
   "fb-half=2",
   "fb-gamma=2",
@@ -173,6 +173,13 @@ kernel_args = [
   "tb710fu-touch=3",
   "tb710fu-keys=1",
   "tb710fu-backlight=1",
+  "diag=1",
+  "tum=g",
+  "tb710fu-gop-frame=1",
+  "tb710fu-dpu-scanout=1",
+  "dpu-scanout=2",
+  "wifi=5",
+  "bt=4",
 ]
 # Do not inject text-fixup0 for dyld_shared_cache_arm64e.03+0x5de1134 on 4 KiB XNU:
 # patching 1 of 4 pages inside a 16 KiB APFS decmpfs block triggers EAUTH (error 94)
