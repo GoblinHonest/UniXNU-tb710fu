@@ -554,12 +554,14 @@ void governorThread(void *, wait_result_t) {
             }
             if (gDdr.ready) {
                 unsigned wantDdr = 0u;
-                if (framing || maxPBusy >= 500u) {
+                if (maxPBusy >= 500u) {
                     wantDdr = kDdrLevels - 1u;
+                } else if (framing && maxPBusy >= 150u) {
+                    wantDdr = 6u;
                 } else if (maxPBusy >= 200u) {
                     wantDdr = 3u + static_cast<unsigned>((maxPBusy - 200u) * (kDdrLevels - 4u) / 300u);
                     if (wantDdr >= kDdrLevels) wantDdr = kDdrLevels - 1u;
-                } else if (maxPBusy >= 80u || busy[0] >= 500u) {
+                } else if (framing || maxPBusy >= 80u || busy[0] >= 500u) {
                     wantDdr = 2u;
                 }
                 if (wantDdr > gDdr.curLevel) {
@@ -595,7 +597,7 @@ extern "C" void tb710fu_cpufreq_start(void) {
     unsigned expected = 0;
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
 
-    unsigned mode = 4, capMHz = 0, minMHz = 0, frameMs = 300, framePct = 60;
+    unsigned mode = 4, capMHz = 0, minMHz = 0, frameMs = 50, framePct = 30;
     PE_parse_boot_argn("tb710fu-cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("tb710fu-cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("tb710fu-cpufreq-min", &minMHz, sizeof(minMHz));
@@ -635,4 +637,15 @@ extern "C" void tb710fu_cpufreq_start(void) {
             gStage = 3;
         }
     }
+}
+
+extern "C" void tb710fu_cpufreq_report(void) {
+    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u)\n",
+           gMode, gStage, gFrameMs, gFramePct,
+           gDomain[0].votedKHz / 1000u, gCurBusyPm[0] / 10u,
+           gDomain[1].votedKHz / 1000u, gCurBusyPm[1] / 10u,
+           gDomain[2].votedKHz / 1000u, gCurBusyPm[2] / 10u,
+           gDomain[3].votedKHz / 1000u, gCurBusyPm[3] / 10u,
+           gL3.votedKHz / 1000u,
+           gDdr.ready ? 1u : 0u, gDdr.curLevel, gDdr.votesOk, gDdr.votesFail);
 }

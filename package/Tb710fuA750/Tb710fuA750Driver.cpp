@@ -1751,7 +1751,9 @@ void dcvsWorker(void *, wait_result_t)
     unsigned stockDvfs = 0;
     PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs));
     unsigned ceiling = 4u, level = 1u;
-    uint64_t prevTime = mach_absolute_time(), quietNs = 0;
+    uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0;
+    uint32_t prevSub = 0, prevRet = 0;
+    (void)native_adreno_fences(&prevSub, &prevRet);
     bool cooling = false;
     native_gpu_dcvs[0] = 1u;
     __atomic_store_n(&gDcvsState, 3u, __ATOMIC_RELAXED);
@@ -1781,17 +1783,60 @@ void dcvsWorker(void *, wait_result_t)
             gDcvsBcl = (r == AdrenoHfiSuccess && !err) ? 1u : 2u;
             if (gDcvsBcl == 1u) ceiling = kTop;
         }
+        uint32_t curSub = 0, curRet = 0;
+        if (native_adreno_fences(&curSub, &curRet) && curSub != prevSub) {
+            prevSub = curSub;
+            lastFenceTime = now;
+        }
+        uint64_t fenceAgeNs = 1000000000ull;
+        if (lastFenceTime && now >= lastFenceTime) {
+            absolutetime_to_nanoseconds(now - lastFenceTime, &fenceAgeNs);
+        }
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
+
+        /* Match caihong PadA750Dcvs: keep active 3K@120Hz compositing >= 578 MHz (lvl 6),
+         * instant boost to ceiling on active display swap, drop to 231 MHz only when truly idle (< 3%). */
+        const bool extended = (stockDvfs == 1u && ceiling == kTop);
+        const bool displayBound = extended && ok && pct >= 3u && fenceAgeNs <= 200000000ull;
+        const unsigned activeFloor = extended ? 6u : 1u;
         unsigned target = level;
-        if (cooling) { target = 1u; quietNs = 0; }
-        else if (pct >= 40u) { target = ceiling; quietNs = 0; }
-        else if (pct >= 25u && level < ceiling) { target = (level + 2u <= ceiling) ? level + 2u : ceiling; quietNs = 0; }
-        else if (pct < 20u) {
+        if (cooling) {
+            target = 1u;
+            quietNs = 0;
+        } else if (pct >= 40u || displayBound) {
+            target = ceiling;
+            quietNs = 0;
+        } else if (pct >= 25u && level < ceiling) {
+            target = (level + 3u <= ceiling) ? level + 3u : ceiling;
+            quietNs = 0;
+        } else if (pct < 3u) {
             quietNs += ns;
-            if (quietNs >= 400000000ull) { target = pct ? (level > 2u ? level - 2u : 1u) : 1u; quietNs = 0; }
-        } else { quietNs = 0; }
+            if (quietNs >= 400000000ull) {
+                target = 1u;
+                quietNs = 0;
+            }
+        } else if (pct < 20u) {
+            if (level < activeFloor) {
+                target = activeFloor;
+                quietNs = 0;
+            } else {
+                quietNs += ns;
+                if (quietNs >= 400000000ull) {
+                    target = (level > activeFloor) ? level - 1u : activeFloor;
+                    quietNs = 0;
+                }
+            }
+        } else {
+            if (level < activeFloor) target = activeFloor;
+            quietNs = 0;
+        }
+        if (!cooling && extended && ok && temp > kResumeTemp) {
+            const unsigned headroom = static_cast<unsigned>(kCoolTemp - temp);
+            const unsigned limit = 1u + (ceiling - 1u) * headroom / kTbGpuHysteresisDeciC;
+            if (target > limit) target = limit;
+        }
         if (target != level) {
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
             level = target;
