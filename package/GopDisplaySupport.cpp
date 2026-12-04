@@ -1212,6 +1212,23 @@ extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)
     }
     dispatch(display, blob);
     gSwapInfoDelivered = gSwapInfoDelivered + 1;
+
+    /* Notify WindowServer of released IOSurface (IOMobileFramebufferLegacy::relbufinfo_notify_dispatch,
+     * 26C5035r 0xfffffe000ac2e780, client list at display+0x2098) so 120 Hz swaps do not stall. */
+    constexpr uint64_t kLegacyRelbufNotifyFixture = 0xfffffe000ac2e780ULL;
+    constexpr unsigned kLegacyRelbufClientsOffset = 0x2098u;
+    typedef void (*RelbufFn)(void *, uint32_t, uint64_t, uint64_t);
+    RelbufFn relbuf = legacyFamilyFunction<RelbufFn>(kLegacyRelbufNotifyFixture);
+    uintptr_t relbufClients = 0;
+    memcpy(&relbufClients, (const unsigned char *)display + kLegacyRelbufClientsOffset, sizeof(relbufClients));
+    if (relbuf && relbufClients) {
+        uint32_t swapID = 0;
+        memcpy(&swapID, blob, sizeof(swapID));
+        if (swapID) {
+            const uint64_t now = mach_absolute_time();
+            relbuf(display, swapID, now, now);
+        }
+    }
 }
 
 extern "C" void native_legacy_hotplug_notify(void *display, uint64_t state)

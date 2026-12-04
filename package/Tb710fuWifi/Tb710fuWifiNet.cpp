@@ -674,7 +674,10 @@ extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)
     gWifiKernelRequest = kernelRequest;
     gWifiOutput = output;
     if (obj->enabled) applyLink(obj, false);
-    printf("TB710FU WifiNet: Apple80211 attached to %p\n", (void *)obj);
+    if (obj->iface) {
+        static_cast<IOService *>(obj->iface)->registerService();
+    }
+    printf("TB710FU WifiNet: Apple80211 attached to %p (re-registered en0)\n", (void *)obj);
     return true;
 }
 

@@ -1175,7 +1175,7 @@ void touch_loop(void)
                         frames, count, reportBuf[0], reportBuf[1], reportBuf[2],
                         reportBuf[3], reportBuf[4], reportBuf[5]);
         }
-        IOSleep(count > 0 ? 3 : 16);
+        IOSleep(count > 0 ? 1 : 16);
     }
     TB710FU_LOG("touch: loop ended\n");
     thread_terminate(current_thread());

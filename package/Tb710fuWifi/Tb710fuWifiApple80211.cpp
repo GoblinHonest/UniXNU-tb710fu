@@ -1002,6 +1002,18 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   for (unsigned waited = 0; !(attached = sheng_ethernet_wifi_attach(ethernet_output, request, kernelRequest)) && waited < 30000; waited += 100) IOSleep(100);
   if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
   gIf = sheng_ethernet_ifnet();
+  for (unsigned waited = 0; !gIf && waited < 3000; waited += 100) {
+    IOSleep(100);
+    gIf = sheng_ethernet_ifnet();
+  }
+  if (gIf) {
+    struct { struct net_event_data data; } payload; memset(&payload, 0, sizeof payload);
+    payload.data.if_family = IFNET_FAMILY_ETHERNET; payload.data.if_unit = 0; snprintf(payload.data.if_name, sizeof payload.data.if_name, "en");
+    struct kev_msg msg; memset(&msg, 0, sizeof msg);
+    msg.vendor_code = KEV_VENDOR_APPLE; msg.kev_class = KEV_NETWORK_CLASS; msg.kev_subclass = KEV_DL_SUBCLASS; msg.event_code = KEV_DL_IF_ATTACHED;
+    msg.dv[0].data_length = sizeof payload; msg.dv[0].data_ptr = &payload;
+    sheng_kev_post(&msg);
+  }
   nw_wifi_set_events(&gEvents);
   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
