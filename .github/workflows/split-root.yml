@@ -10,13 +10,31 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
-      - name: Download the userdata artifact
+      - name: Download the userdata artifact with parallel ranges
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh run download 47345586895 -R "$GITHUB_REPOSITORY" \
-            -n tb710fu-macos-userdata-47345586895 -D root
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2
+          ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/47345586895/artifacts" \
+            --jq '.artifacts[] | select(.name=="tb710fu-macos-userdata-47345586895") | .id')
+          test -n "$ID"
+          mkdir -p root
+          for attempt in 1 2 3 4 5 6; do
+            URL=$(curl -sI -H "Authorization: token $GH_TOKEN" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip" \
+              | awk 'BEGIN{IGNORECASE=1} /^location:/{sub(/^[^:]*: /,""); print}' | tr -d '\r')
+            test -n "$URL"
+            echo "attempt $attempt: $(stat -c %s root/userdata.zip 2>/dev/null || echo 0) bytes present"
+            if aria2c -c -x 16 -s 16 -k 1M --file-allocation=none \
+                 --summary-interval=20 --console-log-level=warn \
+                 -d root -o userdata.zip "$URL"; then
+              break
+            fi
+            sleep 5
+          done
+          unzip -q root/userdata.zip -d root/data
           IMG=$(find root -name userdata-root.img -print -quit)
           test -n "$IMG"
           ls -l "$IMG"
