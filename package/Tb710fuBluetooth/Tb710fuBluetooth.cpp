@@ -1105,15 +1105,85 @@ void btWorker(void *, wait_result_t)
     }
 
     /* Non-blocking H4 bridge between /dev/cu.BLTH (bluetoothd) and 3 Mbaud GENI UART,
-     * with Broadcom/Apple VSC compatibility shim (0xfc79/0xfc5a/0xfc01/0x0c5a/0x0c5b + LE oat). */
+     * with QCA IBS (0xFE sleep / 0xFD wake / 0xFC wake-ack) framing and Broadcom/Apple
+     * VSC compatibility shim (0xfc79/0xfc5a/0xfc01/0x0c5a/0x0c5b + LE oat). */
     static Tb710fuBtVscShim gVscShim = {};
     auto deliverShimRx = [](const uint8_t *p, size_t n) -> size_t {
         return qbt_transport_receive(p, (uint32_t)n);
     };
+    static constexpr uint8_t kIbsWakeAck  = 0xfcu;
+    static constexpr uint8_t kIbsWakeInd  = 0xfdu;
+    static constexpr uint8_t kIbsSleepInd = 0xfeu;
+
     bool wasActive = false;
+    bool ibsAsleep = false;
+    bool ibsWakeAcked = false;
     uint32_t txLogCount = 0;
     uint32_t rxLogCount = 0;
     uint8_t buf[256];
+
+    auto processUartRx = [&](bool deliverToTty) -> bool {
+        uint32_t rxLen = 0;
+        const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
+        if (!rxLen) return false;
+        uint8_t filtered[256];
+        size_t filtLen = 0;
+        for (uint32_t i = 0; i < rxLen; ++i) {
+            const uint8_t b = buf[i];
+            if (gVscShim.rxFramer.pos == 0) {
+                if (b == kIbsSleepInd) {
+                    ibsAsleep = true;
+                    continue;
+                }
+                if (b == kIbsWakeInd) {
+                    const uint8_t ack = kIbsWakeAck;
+                    (void)tb_bt_geni_write(&gGeni, &ack, 1u);
+                    continue;
+                }
+                if (b == kIbsWakeAck) {
+                    ibsAsleep = false;
+                    ibsWakeAcked = true;
+                    continue;
+                }
+            }
+            if (deliverToTty) {
+                filtered[filtLen++] = gVscShim.filterRxByte(gVscShim.rxFramer, b, true);
+            }
+        }
+        if (deliverToTty && filtLen) {
+            if (rxLogCount < 16u) {
+                ++rxLogCount;
+                btprintf("h4 rx #%u len=%u rrc=%d b=%02x %02x %02x %02x %02x %02x %02x\n",
+                         rxLogCount, (unsigned)filtLen, rrc,
+                         filtLen > 0 ? filtered[0] : 0u, filtLen > 1 ? filtered[1] : 0u,
+                         filtLen > 2 ? filtered[2] : 0u, filtLen > 3 ? filtered[3] : 0u,
+                         filtLen > 4 ? filtered[4] : 0u, filtLen > 5 ? filtered[5] : 0u,
+                         filtLen > 6 ? filtered[6] : 0u);
+            }
+            size_t off = 0;
+            while (off < filtLen) {
+                const size_t took = deliverShimRx(filtered + off, filtLen - off);
+                if (!took) break;
+                off += took;
+            }
+        }
+        return true;
+    };
+
+    auto ibsEnsureAwake = [&](bool deliverToTty) {
+        if (!ibsAsleep) return;
+        ibsWakeAcked = false;
+        for (unsigned attempt = 0; attempt < 2u && !ibsWakeAcked; ++attempt) {
+            const uint8_t wake = kIbsWakeInd;
+            (void)tb_bt_geni_write(&gGeni, &wake, 1u);
+            const uint64_t dl = nowNs() + 25000000ull; /* 25 ms */
+            while (nowNs() < dl && !ibsWakeAcked) {
+                if (!processUartRx(deliverToTty)) delayUs(200);
+            }
+        }
+        ibsAsleep = false;
+    };
+
     for (;;) {
         bool busy = false;
         const bool active = qbt_transport_active();
@@ -1121,9 +1191,10 @@ void btWorker(void *, wait_result_t)
             gVscShim.reset();
             txLogCount = 0;
             rxLogCount = 0;
-            btprintf("h4 bridge active=%u\n", (unsigned)active);
+            btprintf("h4 bridge active=%u ibs_asleep=%u\n", (unsigned)active, (unsigned)ibsAsleep);
             wasActive = active;
         }
+        if (processUartRx(active)) busy = true;
         if (active) {
             gVscShim.drainRx(deliverShimRx);
             for (unsigned frames = 0; frames < 8u; ++frames) {
@@ -1134,8 +1205,9 @@ void btWorker(void *, wait_result_t)
                     continue;
                 }
                 if (action == 1) {
+                    ibsEnsureAwake(true);
                     const int wrc = tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
-                    if (txLogCount < 24u) {
+                    if (txLogCount < 16u) {
                         ++txLogCount;
                         const uint16_t op = gVscShim.txHave >= 3 ? (uint16_t)(gVscShim.txBuf[1] | ((uint16_t)gVscShim.txBuf[2] << 8)) : 0u;
                         btprintf("h4 tx #%u type=0x%02x op=0x%04x len=%u wrc=%d\n",
@@ -1148,21 +1220,7 @@ void btWorker(void *, wait_result_t)
                 }
                 break;
             }
-            uint32_t rxLen = 0;
-            const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
-            if (rxLen) {
-                if (rxLogCount < 24u) {
-                    ++rxLogCount;
-                    btprintf("h4 rx #%u len=%u rrc=%d b=%02x %02x %02x %02x %02x %02x %02x\n",
-                             rxLogCount, (unsigned)rxLen, rrc,
-                             rxLen > 0 ? buf[0] : 0u, rxLen > 1 ? buf[1] : 0u,
-                             rxLen > 2 ? buf[2] : 0u, rxLen > 3 ? buf[3] : 0u,
-                             rxLen > 4 ? buf[4] : 0u, rxLen > 5 ? buf[5] : 0u,
-                             rxLen > 6 ? buf[6] : 0u);
-                }
-                (void)gVscShim.forwardRealRx(buf, rxLen, deliverShimRx);
-                busy = true;
-            }
+            if (processUartRx(true)) busy = true;
             gVscShim.drainRx(deliverShimRx);
         }
         if (!busy) {
