@@ -1,0 +1,64 @@
+name: split root artifact
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  split:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the userdata artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 47345586895 -R "$GITHUB_REPOSITORY" \
+            -n tb710fu-macos-userdata-47345586895 -D root
+          IMG=$(find root -name userdata-root.img -print -quit)
+          test -n "$IMG"
+          ls -l "$IMG"
+          sha256sum "$IMG" | tee root-image.sha256
+      - name: Split into 4 GiB parts
+        run: |
+          set -euo pipefail
+          mkdir -p parts
+          IMG=$(find root -name userdata-root.img -print -quit)
+          split -b 4G -d -a 2 "$IMG" parts/part-
+          ls -l parts
+          sha256sum parts/* | tee parts.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-part-00
+          path: parts/part-00
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-part-01
+          path: parts/part-01
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-part-02
+          path: parts/part-02
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-part-03
+          path: parts/part-03
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-part-04
+          path: parts/part-04
+          retention-days: 3
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-sha
+          path: |
+            root-image.sha256
+            parts.sha256
+          retention-days: 3
