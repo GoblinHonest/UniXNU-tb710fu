@@ -7,7 +7,7 @@ permissions:
 jobs:
   split:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - name: Download the userdata artifact with parallel ranges
@@ -39,44 +39,348 @@ jobs:
           test -n "$IMG"
           ls -l "$IMG"
           sha256sum "$IMG" | tee root-image.sha256
-      - name: Split into 4 GiB parts
+      - name: Split into 256 MiB chunks
         run: |
           set -euo pipefail
-          mkdir -p parts
+          mkdir -p chunks
           IMG=$(find root -name userdata-root.img -print -quit)
-          split -b 4G -d -a 2 "$IMG" parts/part-
-          ls -l parts
-          sha256sum parts/* | tee parts.sha256
+          split -b 256M -d -a 2 "$IMG" chunks/chunk-
+          ls -l chunks | head
+          sha256sum chunks/* | tee chunks.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: root-part-00
-          path: parts/part-00
+          name: root-chunk-00
+          path: chunks/chunk-00
           retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
-          name: root-part-01
-          path: parts/part-01
+          name: root-chunk-01
+          path: chunks/chunk-01
           retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
-          name: root-part-02
-          path: parts/part-02
+          name: root-chunk-02
+          path: chunks/chunk-02
           retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
-          name: root-part-03
-          path: parts/part-03
+          name: root-chunk-03
+          path: chunks/chunk-03
           retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
-          name: root-part-04
-          path: parts/part-04
+          name: root-chunk-04
+          path: chunks/chunk-04
           retention-days: 3
-          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-05
+          path: chunks/chunk-05
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-06
+          path: chunks/chunk-06
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-07
+          path: chunks/chunk-07
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-08
+          path: chunks/chunk-08
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-09
+          path: chunks/chunk-09
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-10
+          path: chunks/chunk-10
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-11
+          path: chunks/chunk-11
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-12
+          path: chunks/chunk-12
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-13
+          path: chunks/chunk-13
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-14
+          path: chunks/chunk-14
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-15
+          path: chunks/chunk-15
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-16
+          path: chunks/chunk-16
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-17
+          path: chunks/chunk-17
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-18
+          path: chunks/chunk-18
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-19
+          path: chunks/chunk-19
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-20
+          path: chunks/chunk-20
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-21
+          path: chunks/chunk-21
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-22
+          path: chunks/chunk-22
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-23
+          path: chunks/chunk-23
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-24
+          path: chunks/chunk-24
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-25
+          path: chunks/chunk-25
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-26
+          path: chunks/chunk-26
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-27
+          path: chunks/chunk-27
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-28
+          path: chunks/chunk-28
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-29
+          path: chunks/chunk-29
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-30
+          path: chunks/chunk-30
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-31
+          path: chunks/chunk-31
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-32
+          path: chunks/chunk-32
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-33
+          path: chunks/chunk-33
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-34
+          path: chunks/chunk-34
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-35
+          path: chunks/chunk-35
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-36
+          path: chunks/chunk-36
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-37
+          path: chunks/chunk-37
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-38
+          path: chunks/chunk-38
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-39
+          path: chunks/chunk-39
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-40
+          path: chunks/chunk-40
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-41
+          path: chunks/chunk-41
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-42
+          path: chunks/chunk-42
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-43
+          path: chunks/chunk-43
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-44
+          path: chunks/chunk-44
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-45
+          path: chunks/chunk-45
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-46
+          path: chunks/chunk-46
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-47
+          path: chunks/chunk-47
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-48
+          path: chunks/chunk-48
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-49
+          path: chunks/chunk-49
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-50
+          path: chunks/chunk-50
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-51
+          path: chunks/chunk-51
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-52
+          path: chunks/chunk-52
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-53
+          path: chunks/chunk-53
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-54
+          path: chunks/chunk-54
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-55
+          path: chunks/chunk-55
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-56
+          path: chunks/chunk-56
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-57
+          path: chunks/chunk-57
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-58
+          path: chunks/chunk-58
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-59
+          path: chunks/chunk-59
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-60
+          path: chunks/chunk-60
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-61
+          path: chunks/chunk-61
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-62
+          path: chunks/chunk-62
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-63
+          path: chunks/chunk-63
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-64
+          path: chunks/chunk-64
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-chunk-65
+          path: chunks/chunk-65
+          retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
           name: root-sha
           path: |
             root-image.sha256
-            parts.sha256
+            chunks.sha256
           retention-days: 3
