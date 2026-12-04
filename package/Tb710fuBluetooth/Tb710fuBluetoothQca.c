@@ -95,17 +95,18 @@ int tb_bt_qca_nvm_prepare(uint8_t *fw, uint32_t size, uint8_t baud_code, TbBtQca
         out->tags++;
         switch (id) {
         case TB_BT_QCA_TAG_HCI:
-            /* btqca: data[0] |= 0x80 (software inband sleep), data[1] = baud code for WCN3991 and later. */
+            /* Keep pure H4 mode (clear bit 7 IBS enable) since bt=4 bridges raw H4 to /dev/cu.BLTH
+             * without an IBS sleep/wake framing layer; set data[1] = baud code for WCN3991+. */
             if (len < 3u) return -1;
             out->tag_hci++;
-            data[0] = (uint8_t)(data[0] | 0x80u);
+            data[0] = (uint8_t)(data[0] & ~0x80u);
             data[1] = baud_code;
             out->baud_code_written = data[1];
             break;
         case TB_BT_QCA_TAG_DEEP_SLEEP:
             if (len < 1u) return -1;
             out->tag_deep_sleep++;
-            data[0] = (uint8_t)(data[0] | 0x01u);
+            data[0] = (uint8_t)(data[0] & ~0x01u);
             break;
         case TB_BT_QCA_TAG_BD_ADDR:
             if (len != 6u) return -1;

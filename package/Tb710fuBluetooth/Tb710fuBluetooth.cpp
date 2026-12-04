@@ -53,6 +53,7 @@
 #include "Tb710fuBluetoothFirmware.h"
 #include "Tb710fuBluetoothGeni.h"
 #include "Tb710fuBluetoothHci.h"
+#include "Tb710fuBluetoothHciShim.h"
 #include "Tb710fuBluetoothPower.h"
 #include "Tb710fuBluetoothQca.h"
 #include "qbt_transport.h"
@@ -1057,6 +1058,11 @@ void btWorker(void *, wait_result_t)
         for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
         for (unsigned i = 0; i < 6; ++i) btAddr[i] = (uint8_t)(h >> (8 * i));
         btAddr[0] = (uint8_t)((btAddr[0] & 0xfeu) | 0x02u);
+        if (tb_bt_qca_write_bdaddr(&kQcaIo, btAddr) == 0 &&
+            tb_bt_qca_read_bdaddr(&kQcaIo, gBdAddr) == 0) {
+            btprintf("bd addr programmed %02x:%02x:%02x:%02x:%02x:%02x\n",
+                     gBdAddr[0], gBdAddr[1], gBdAddr[2], gBdAddr[3], gBdAddr[4], gBdAddr[5]);
+        }
     }
 
     static const struct qbt_transport_ops kTtyOps = {
@@ -1098,22 +1104,45 @@ void btWorker(void *, wait_result_t)
         radio->release();
     }
 
-    /* Non-blocking H4 bridge between /dev/cu.BLTH (bluetoothd) and 3 Mbaud GENI UART. */
+    /* Non-blocking H4 bridge between /dev/cu.BLTH (bluetoothd) and 3 Mbaud GENI UART,
+     * with Broadcom/Apple VSC compatibility shim (0xfc79/0xfc5a/0xfc01/0x0c5a/0x0c5b + LE oat). */
+    static Tb710fuBtVscShim gVscShim = {};
+    auto deliverShimRx = [](const uint8_t *p, size_t n) -> size_t {
+        return qbt_transport_receive(p, (uint32_t)n);
+    };
+    bool wasActive = false;
     uint8_t buf[256];
     for (;;) {
         bool busy = false;
-        if (qbt_transport_active()) {
-            const uint32_t txLen = qbt_transport_tx_take(buf, sizeof(buf));
-            if (txLen) {
-                (void)tb_bt_geni_write(&gGeni, buf, txLen);
-                busy = true;
+        const bool active = qbt_transport_active();
+        if (active != wasActive) {
+            gVscShim.reset();
+            wasActive = active;
+        }
+        if (active) {
+            gVscShim.drainRx(deliverShimRx);
+            for (unsigned frames = 0; frames < 8u; ++frames) {
+                const int action = gVscShim.pullFrame(qbt_transport_tx_take);
+                if (action == 2) {
+                    gVscShim.drainRx(deliverShimRx);
+                    busy = true;
+                    continue;
+                }
+                if (action == 1) {
+                    (void)tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
+                    gVscShim.consumeForwarded();
+                    busy = true;
+                    continue;
+                }
+                break;
             }
             uint32_t rxLen = 0;
             (void)tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
             if (rxLen) {
-                (void)qbt_transport_receive(buf, rxLen);
+                (void)gVscShim.forwardRealRx(buf, rxLen, deliverShimRx);
                 busy = true;
             }
+            gVscShim.drainRx(deliverShimRx);
         }
         if (!busy) {
             IOSleep(1);
