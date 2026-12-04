@@ -1184,6 +1184,7 @@ void btWorker(void *, wait_result_t)
         ibsAsleep = false;
     };
 
+    uint32_t idleTicks = 0;
     for (;;) {
         bool busy = false;
         const bool active = qbt_transport_active();
@@ -1191,6 +1192,7 @@ void btWorker(void *, wait_result_t)
             gVscShim.reset();
             txLogCount = 0;
             rxLogCount = 0;
+            idleTicks = 0;
             btprintf("h4 bridge active=%u ibs_asleep=%u\n", (unsigned)active, (unsigned)ibsAsleep);
             wasActive = active;
         }
@@ -1223,8 +1225,11 @@ void btWorker(void *, wait_result_t)
             if (processUartRx(true)) busy = true;
             gVscShim.drainRx(deliverShimRx);
         }
-        if (!busy) {
-            IOSleep(1);
+        if (busy) {
+            idleTicks = 0;
+        } else {
+            ++idleTicks;
+            IOSleep(idleTicks < 20u ? 1u : (idleTicks < 80u ? 4u : 15u));
         }
     }
 }

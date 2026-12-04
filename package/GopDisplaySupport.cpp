@@ -581,6 +581,9 @@ extern "C" void native_legacy_power_transition(bool on)
     }
     lastState = next;
     printf("TB710FU GopDisplay: pm transition -> %s\n", on ? "ON" : "OFF");
+    if (!on) {
+        tb710fu_gop_blank_now();
+    }
     (void)tb710fu_backlight_power(on);
 }
 
@@ -1020,6 +1023,7 @@ extern "C" void native_legacy_retirement_observed(IOService *display)
     gRetirements = gRetirements + 1;
     if (!gRetireLogged) {
         gRetireLogged = true;
+        tb710fu_gop_blank_now();
         printf("TB710FU GopDisplay: first retirement display=%p retires=%llu\n",
                (void *)display, (unsigned long long)gRetirements);
     }

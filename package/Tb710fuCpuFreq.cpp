@@ -70,8 +70,8 @@ Levels gLevels[kDomains], gL3Levels;
 unsigned gMode = 4;
 uint32_t gCapKHz = 0;
 uint32_t gFloorKHz = 0;
-unsigned gFrameMs = 300;
-unsigned gFramePct = 60;
+unsigned gFrameMs = 64;
+unsigned gFramePct = 30;
 IOLock *gLock = nullptr;
 unsigned gStarted = 0;
 volatile uint32_t gStage = 0;
@@ -274,21 +274,21 @@ void governorThread(void *, wait_result_t) {
 
             unsigned want = l.count - 1;
             if (busy[d] < 650) {
-                const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * busy[d] * 175 / 100000;
+                const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * busy[d] * 145 / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
             if (framing) {
-                const unsigned floorPct = (d > 0 && busy[d] >= 150) ? (gFramePct > 80u ? gFramePct : 80u) : gFramePct;
+                const unsigned floorPct = (d > 0 && busy[d] >= 300) ? (gFramePct > 60u ? gFramePct : 60u) : gFramePct;
                 while (want + 1 < l.count &&
                        static_cast<uint64_t>(l.khz[want]) * 100 < static_cast<uint64_t>(l.khz[l.count - 1]) * floorPct) {
                     ++want;
                 }
             }
             if (d > 0) {
-                quiet[d] = busy[d] < 100 ? quiet[d] + 1 : 0;
-                if (quiet[d] < (fastPoll ? 24u : 12u)) {
-                    while (want + 1 < l.count && l.khz[want] * 2 < l.khz[l.count - 1]) ++want;
+                quiet[d] = busy[d] < 250 ? quiet[d] + 1 : 0;
+                if (quiet[d] < (fastPoll ? 12u : 6u)) {
+                    while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
                 }
             }
             if (want > cur[d]) {
@@ -322,8 +322,12 @@ void governorThread(void *, wait_result_t) {
             }
             if (l3Ready && gL3Levels.count) {
                 unsigned wantL3 = gL3Levels.count - 1;
-                if (!framing && maxPBusy < 500) {
-                    wantL3 = static_cast<unsigned>(maxPBusy * (gL3Levels.count - 1) / 500);
+                if (maxPBusy < 650) {
+                    wantL3 = static_cast<unsigned>(maxPBusy * (gL3Levels.count - 1) / 650);
+                    if (framing) {
+                        const unsigned floorL3 = (gL3Levels.count - 1) * 30u / 100u;
+                        if (wantL3 < floorL3) wantL3 = floorL3;
+                    }
                 }
                 if (wantL3 > curL3) {
                     curL3 = wantL3;

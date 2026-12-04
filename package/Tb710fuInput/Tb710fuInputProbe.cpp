@@ -1036,6 +1036,18 @@ void touch_loop(void)
     uint8_t reportBuf[TB710FU_NVT_POINT_REPORT_BYTES];
 
     while (!gStop) {
+        if (tb710fu_backlight_is_off()) {
+            if (pointerId != 0u) {
+                pointer_submit(0, pointerX, pointerY);
+                pointerId = 0u;
+            }
+            if (gPrevTouchCount != 0u) {
+                touch_submit(nullptr, 0);
+            }
+            waitForLift = false;
+            IOSleep(100);
+            continue;
+        }
         struct tb710fu_nvt_point rawPoints[TB710FU_NVT_MAX_CONTACTS];
         struct tb710fu_track_point points[TB710FU_TRACK_SLOTS];
         int count;
@@ -1081,15 +1093,9 @@ void touch_loop(void)
         }
         if (count < 0) continue;
 
-        /* Tap on a sleeping panel wakes the display cleanly without clicking. */
-        if (count > 0 && tb710fu_backlight_is_off()) {
-            TB710FU_LOG("touch: wake gesture -> backlight ON\n");
-            (void)tb710fu_backlight_power(true);
-            if (auto *root = ::IOService::getPMRootDomain()) {
-                root->requestUserActive(gTouchDevice, "TouchScreen");
-            }
-            waitForLift = true;
-            IOSleep(8);
+        /* Do not wake on touch while the panel is off; only the Power button wakes. */
+        if (tb710fu_backlight_is_off()) {
+            IOSleep(100);
             continue;
         }
         if (waitForLift) {
@@ -1169,7 +1175,7 @@ void touch_loop(void)
                         frames, count, reportBuf[0], reportBuf[1], reportBuf[2],
                         reportBuf[3], reportBuf[4], reportBuf[5]);
         }
-        IOSleep(count > 0 ? 8 : 10);
+        IOSleep(count > 0 ? 3 : 16);
     }
     TB710FU_LOG("touch: loop ended\n");
     thread_terminate(current_thread());
