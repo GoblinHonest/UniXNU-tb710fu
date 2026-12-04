@@ -317,6 +317,7 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
     case BT_FIONBIO: case BT_FIOASYNC:
         break;
     default:
+        printf("[bluetooth tty] unknown ioctl 0x%08x\n", (unsigned)(uint32_t)cmd);
         error=ENOTTY;
     }
     lck_mtx_unlock(&bt_tty_lock);

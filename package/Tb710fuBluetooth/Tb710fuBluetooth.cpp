@@ -1111,12 +1111,17 @@ void btWorker(void *, wait_result_t)
         return qbt_transport_receive(p, (uint32_t)n);
     };
     bool wasActive = false;
+    uint32_t txLogCount = 0;
+    uint32_t rxLogCount = 0;
     uint8_t buf[256];
     for (;;) {
         bool busy = false;
         const bool active = qbt_transport_active();
         if (active != wasActive) {
             gVscShim.reset();
+            txLogCount = 0;
+            rxLogCount = 0;
+            btprintf("h4 bridge active=%u\n", (unsigned)active);
             wasActive = active;
         }
         if (active) {
@@ -1129,7 +1134,14 @@ void btWorker(void *, wait_result_t)
                     continue;
                 }
                 if (action == 1) {
-                    (void)tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
+                    const int wrc = tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
+                    if (txLogCount < 24u) {
+                        ++txLogCount;
+                        const uint16_t op = gVscShim.txHave >= 3 ? (uint16_t)(gVscShim.txBuf[1] | ((uint16_t)gVscShim.txBuf[2] << 8)) : 0u;
+                        btprintf("h4 tx #%u type=0x%02x op=0x%04x len=%u wrc=%d\n",
+                                 txLogCount, (unsigned)gVscShim.txBuf[0], (unsigned)op,
+                                 (unsigned)gVscShim.txHave, wrc);
+                    }
                     gVscShim.consumeForwarded();
                     busy = true;
                     continue;
@@ -1137,8 +1149,17 @@ void btWorker(void *, wait_result_t)
                 break;
             }
             uint32_t rxLen = 0;
-            (void)tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
+            const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
             if (rxLen) {
+                if (rxLogCount < 24u) {
+                    ++rxLogCount;
+                    btprintf("h4 rx #%u len=%u rrc=%d b=%02x %02x %02x %02x %02x %02x %02x\n",
+                             rxLogCount, (unsigned)rxLen, rrc,
+                             rxLen > 0 ? buf[0] : 0u, rxLen > 1 ? buf[1] : 0u,
+                             rxLen > 2 ? buf[2] : 0u, rxLen > 3 ? buf[3] : 0u,
+                             rxLen > 4 ? buf[4] : 0u, rxLen > 5 ? buf[5] : 0u,
+                             rxLen > 6 ? buf[6] : 0u);
+                }
                 (void)gVscShim.forwardRealRx(buf, rxLen, deliverShimRx);
                 busy = true;
             }
