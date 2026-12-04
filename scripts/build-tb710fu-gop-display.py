@@ -422,10 +422,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n',
          '                IOLog("TB710FU GopDisplay: framebuffer mapped %ux%u stride=%u phys=%llx primary=%u\\n",\n'
          '                    width,height,(unsigned)video.v_rowBytes,(unsigned long long)mapping->getPhysicalAddress(),video.v_display==1?1u:0u);\n'
-         '                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'
-         '                /* Enable IOMobileFramebufferUserClient API-power dispatch (byte 0x8c verified on 26C5035r)\n'
-         '                 * so macOS idle display sleep invokes applyStateRequest(powered=0) -> SY7758 backlight off. */\n'
-         '                *(reinterpret_cast<uint8_t *>(this) + 0x8c) = 1;\n'),
+         '                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'),
         ('        if(enabled!=1 || phase!=4 || !provider || !bootMapping || !primary) {\n'
          '            native_legacy_pm_observed(1,kIOReturnNotReady,0);native_legacy_parent_stop(this,provider);return false;\n',
          '        if(enabled!=1 || phase!=4 || !provider || !bootMapping || !primary) {\n'
@@ -493,6 +490,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        return kIOReturnSuccess;\n'
          '    }\n',
          '    uint32_t tbActiveHz=0;\n'
+         '    bool tbRegistered=false;\n'
          '    static uint32_t tbTimingIdToHz(uint32_t timingID) {\n'
          '        if(timingID==kDisplayTimingID)return 144u;\n'
          '        if(timingID==kDisplayTimingID+1u)return 120u;\n'
@@ -511,7 +509,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        const bool changed=(tbActiveHz!=chosenHz);\n'
          '        tbActiveHz=chosenHz;\n'
          '        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);\n'
-         '        if(changed && primary)native_legacy_set_refresh_properties(this);\n'
+         '        if(changed && tbRegistered && primary)native_legacy_set_refresh_properties(this);\n'
          '        native_legacy_mode_observed(1,colorID,timingID,kIOReturnSuccess);\n'
          '        return kIOReturnSuccess;\n'
          '    }\n'),
@@ -751,6 +749,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('setProperty("TimingElements",timings) && ',
          'setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",prefTimings) && '
          'setDigitalOutMode(kDisplayColorID,prefTimingID)==kIOReturnSuccess && '),
+        ('        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);\n'
+         '        IOService::registerService(options);native_legacy_registration_observed(this);\n',
+         '        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);\n'
+         '        tbRegistered=true;\n'
+         '        IOService::registerService(options);native_legacy_registration_observed(this);\n'),
         ('        unsigned hz=native_legacy_refresh_hz();\n'
          '        if(hz<=60 || hz>240)return true;\n',
          '        unsigned hz=tbActiveHz?tbActiveHz:native_legacy_refresh_hz();\n'
