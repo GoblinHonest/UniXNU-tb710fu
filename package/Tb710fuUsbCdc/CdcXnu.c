@@ -95,6 +95,8 @@ extern int tb710fu_backlight_set_level(uint32_t level)
     __attribute__((weak_import));
 extern void tb710fu_input_report(void)
     __attribute__((weak_import));
+extern void tb710fu_input_type(const char *text)
+    __attribute__((weak_import));
 extern volatile uint32_t armcpu_gic_ready;
 extern volatile uint64_t armcpu_timer_interrupts;
 extern kern_return_t armcpu_spi_attach(uint32_t intid, bool edge,
@@ -713,7 +715,7 @@ static unsigned cdc_verb(const char *verb)
     static const char *const names[] = {
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
-        "bl", "input", "wifi"
+        "bl", "input", "wifi", "type"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -983,6 +985,12 @@ static void cdc_exec_pending_cmd(void)
         cdc_log("TB710FU CDC: cmd=wifi\n");
         if (tb710fu_wifi_cdc_command) tb710fu_wifi_cdc_command(arg);
         else cdc_log("TB710FU SHELL: wifi unavailable\n");
+        return;
+    } else if (cmd == 17u) {
+        const char *arg = gRxArg[0] != '\0' ? gRxArg : "";
+        cdc_log("TB710FU CDC: cmd=type\n");
+        if (tb710fu_input_type) tb710fu_input_type(arg);
+        else cdc_log("TB710FU SHELL: type unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;

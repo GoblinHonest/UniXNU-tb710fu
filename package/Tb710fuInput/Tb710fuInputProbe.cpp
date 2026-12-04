@@ -139,6 +139,7 @@ enum HidDeviceKind {
     kHidTouch = 0,
     kHidKeys = 1,
     kHidPointer = 2,
+    kHidKeyboard = 3,
 };
 
 struct InputBuffers {
@@ -149,17 +150,20 @@ struct InputBuffers {
     uint64_t touchVtable[TB710FU_HID_VTABLE_SLOTS];
     uint64_t keysVtable[TB710FU_HID_VTABLE_SLOTS];
     uint64_t pointerVtable[TB710FU_HID_VTABLE_SLOTS];
+    uint64_t keyboardVtable[TB710FU_HID_VTABLE_SLOTS];
 };
 InputBuffers *gBuf = nullptr;
 
 ::IOService *gTouchDevice = nullptr;
 ::IOService *gKeysDevice = nullptr;
 ::IOService *gPointerDevice = nullptr;
+::IOService *gKeyboardDevice = nullptr;
 ::IOService *gHidResource = nullptr;
 
 bool gTouchVtableReady = false;
 bool gKeysVtableReady = false;
 bool gPointerVtableReady = false;
+bool gKeyboardVtableReady = false;
 bool gHidMetaAttempted = false;
 bool gTouchReportSent = false;
 bool gKeysReportSent = false;
@@ -172,6 +176,7 @@ int gStop = 0;
 IOBufferMemoryDescriptor *gTouchReport = nullptr;
 IOBufferMemoryDescriptor *gKeysReport = nullptr;
 IOBufferMemoryDescriptor *gPointerReport = nullptr;
+IOBufferMemoryDescriptor *gKeyboardReport = nullptr;
 uint8_t gLastTouch[TB710FU_HID_TOUCH_BYTES];
 uint8_t gLastKeys[TB710FU_HID_KEY_BYTES];
 uint8_t gLastPointer[TB710FU_HID_POINTER_BYTES];
@@ -425,6 +430,8 @@ bool adopt_vtable(::IOService *device, uint64_t *table, HidDeviceKind kind)
         gTouchVtableReady = true;
     } else if (kind == kHidPointer) {
         gPointerVtableReady = true;
+    } else if (kind == kHidKeyboard) {
+        gKeyboardVtableReady = true;
     } else {
         gKeysVtableReady = true;
     }
@@ -450,8 +457,35 @@ IOReturn submit_report(::IOService *device, uint64_t *table, IOBufferMemoryDescr
     return ((HidReportFunction)function)(device, report, 0u /* kIOHIDReportTypeInput */, 0u);
 }
 
+/* Standard 8-byte USB HID Boot Keyboard descriptor (modifier + reserved + 6 keys). */
+const uint8_t kKeyboardReportDescriptor[] = {
+    0x05u, 0x01u, /* Usage Page (Generic Desktop) */
+    0x09u, 0x06u, /* Usage (Keyboard) */
+    0xA1u, 0x01u, /* Collection (Application) */
+    0x05u, 0x07u, /*   Usage Page (Keyboard/Keypad) */
+    0x19u, 0xE0u, /*   Usage Minimum (Left Control) */
+    0x29u, 0xE7u, /*   Usage Maximum (Right GUI) */
+    0x15u, 0x00u, /*   Logical Minimum (0) */
+    0x25u, 0x01u, /*   Logical Maximum (1) */
+    0x75u, 0x01u, /*   Report Size (1) */
+    0x95u, 0x08u, /*   Report Count (8) */
+    0x81u, 0x02u, /*   Input (Data, Var, Abs) */
+    0x95u, 0x01u, /*   Report Count (1) */
+    0x75u, 0x08u, /*   Report Size (8) */
+    0x81u, 0x01u, /*   Input (Const) */
+    0x95u, 0x06u, /*   Report Count (6) */
+    0x75u, 0x08u, /*   Report Size (8) */
+    0x15u, 0x00u, /*   Logical Minimum (0) */
+    0x25u, 0x65u, /*   Logical Maximum (101) */
+    0x05u, 0x07u, /*   Usage Page (Keyboard/Keypad) */
+    0x19u, 0x00u, /*   Usage Minimum (0) */
+    0x29u, 0x65u, /*   Usage Maximum (101) */
+    0x81u, 0x00u, /*   Input (Data, Array) */
+    0xC0u         /* End Collection */
+};
+
 /* The family calls this through the adopted table; `self` is the IOHIDDevice
- * instance, which is how the two descriptors are told apart. */
+ * instance, which is how the descriptors are told apart. */
 IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
 {
     const uint8_t *descriptor;
@@ -467,6 +501,9 @@ IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
     } else if ((const void *)self == (const void *)gKeysDevice) {
         descriptor = tb710fu_hid_keys_descriptor;
         length = tb710fu_hid_keys_descriptor_bytes;
+    } else if ((const void *)self == (const void *)gKeyboardDevice) {
+        descriptor = kKeyboardReportDescriptor;
+        length = (unsigned)sizeof(kKeyboardReportDescriptor);
     } else {
         return kIOReturnNotAttached;
     }
@@ -1453,6 +1490,18 @@ void keys_start(void)
     gKeysThread = nullptr;
     __atomic_store_n(&gKeysReady, 1u, __ATOMIC_RELEASE);
     TB710FU_LOG("keys: poll thread running\n");
+
+    gKeyboardDevice = create_hid_device("TB710FU Keyboard", 0x01u, 0x06u, 0x17EFu, 0x0004u,
+                                        gBuf->keyboardVtable, kHidKeyboard);
+    if (gKeyboardDevice) {
+        if (start_hid_device(gKeyboardDevice, "TB710FU Keyboard")) {
+            gKeyboardReport = IOBufferMemoryDescriptor::withCapacity(8u, kIODirectionNone);
+            TB710FU_LOG("keyboard: virtual HID keyboard ready (%p)\n", (void *)gKeyboardDevice);
+        } else {
+            gKeyboardDevice->release();
+            gKeyboardDevice = nullptr;
+        }
+    }
 }
 
 } /* namespace */
@@ -1486,6 +1535,58 @@ extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value)
     }
     IOLockUnlock(lock);
     return prev;
+}
+
+extern "C" void tb710fu_input_type(const char *text)
+{
+    if (!gKeyboardDevice || !gKeyboardVtableReady || !gKeyboardReport || !gBuf) {
+        printf("TB710FU Keyboard: unavailable\n");
+        return;
+    }
+    auto sendKey = [](uint8_t mod, uint8_t code) {
+        uint8_t rep[8] = {mod, 0u, code, 0u, 0u, 0u, 0u, 0u};
+        (void)submit_report(gKeyboardDevice, gBuf->keyboardVtable, gKeyboardReport, rep, 8u);
+        IOSleep(30);
+        uint8_t up[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        (void)submit_report(gKeyboardDevice, gBuf->keyboardVtable, gKeyboardReport, up, 8u);
+        IOSleep(30);
+    };
+    unsigned sent = 0u;
+    if (text) {
+        for (const char *p = text; *p != '\0'; ++p) {
+            const char c = *p;
+            uint8_t mod = 0u;
+            uint8_t code = 0u;
+            if (c >= 'a' && c <= 'z') {
+                code = (uint8_t)(0x04u + (c - 'a'));
+            } else if (c >= 'A' && c <= 'Z') {
+                mod = 0x02u;
+                code = (uint8_t)(0x04u + (c - 'A'));
+            } else if (c >= '1' && c <= '9') {
+                code = (uint8_t)(0x1Eu + (c - '1'));
+            } else if (c == '0') {
+                code = 0x27u;
+            } else if (c == ' ') {
+                code = 0x2Cu;
+            } else if (c == '-') {
+                code = 0x2Du;
+            } else if (c == '_') {
+                mod = 0x02u; code = 0x2Du;
+            } else if (c == '.') {
+                code = 0x37u;
+            } else if (c == '@') {
+                mod = 0x02u; code = 0x1Fu;
+            } else if (c == '!') {
+                mod = 0x02u; code = 0x1Eu;
+            }
+            if (code) {
+                sendKey(mod, code);
+                ++sent;
+            }
+        }
+    }
+    sendKey(0u, 0x28u); /* Return / Enter */
+    printf("TB710FU Keyboard: typed %u chars + Enter\n", sent);
 }
 
 extern "C" void tb710fu_input_report(void)
