@@ -34,6 +34,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" volatile int32_t native_tb710fu_wifi_stats[16];
 extern "C" void tb710fu_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_Tb710fuWifiNet.cpp");
+extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
 
 #define TB_SIOCSA80211 0x802869c8UL
 #define TB_SIOCGA80211 0xc02869c9UL
@@ -406,6 +407,11 @@ void applyLink(Tb710fuWifiNetObj *obj, bool up)
         setLink(obj, kIONetworkLinkValid | kIONetworkLinkActive, obj->medium, 1000000000ULL, nullptr);
     } else {
         setLink(obj, kIONetworkLinkValid, nullptr, 0ULL, nullptr);
+    }
+    if (obj->iface && gLiveIfaceVtable) {
+        typedef ifnet_t (*GetIfnetFn)(const void *);
+        ifnet_t ifp = ifaceSlot<GetIfnetFn>(kIfaceSlotGetIfnet)(obj->iface);
+        if (ifp) (void)ifnet_set_link_quality(ifp, up ? 100 : -2);
     }
 }
 

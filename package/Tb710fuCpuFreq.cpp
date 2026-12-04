@@ -22,6 +22,8 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <string.h>
+#include "Tb710fuA750/QcomRpmh.h"
 
 extern "C" {
 extern uint64_t tb710fu_cpu_idle_mach(int cpu);
@@ -45,6 +47,46 @@ constexpr uint32_t kRegPerfState = 0x320;
 constexpr unsigned kLutEntries = 40;
 constexpr uint32_t kXoKHz = 19200;
 constexpr uint32_t kGpllHalfKHz = 300000;
+
+// SM8650 RPMh BCM voting for CPU-side LLCC (SH0) + LPDDR5X (MC0) + ACV perfmode.
+// Provenance: breezeczz/UniXNU-caihong package/PadCpuFreq.cpp.
+constexpr uint64_t kRscBase = 0x17a20000ULL;
+constexpr uint64_t kRscSize = 0x10000ULL;
+constexpr uint32_t kRscTcs = 0xd00u;
+constexpr unsigned kOwnedTcs = 2u;
+constexpr uint64_t kCmdDbBase = 0x81c60000ULL;
+constexpr uint64_t kCmdDbSize = 0x20000u;
+constexpr unsigned kDdrLevels = 10u;
+constexpr uint32_t kCpuDdrKbps[kDdrLevels] = {
+    0u, 2136718u, 3000000u, 6074218u, 6671875u,
+    8171875u, 10687500u, 12449218u, 14398437u, 16500000u
+};
+
+struct BcmInfo {
+    uint32_t addr;
+    uint32_t unit;
+    uint16_t width;
+    uint8_t vcd;
+    bool valid;
+};
+
+struct CpuDdrVoter {
+    IOMemoryMap *rscMap;
+    uintptr_t rscVa;
+    BcmInfo sh0;
+    BcmInfo mc0;
+    BcmInfo acv;
+    uint32_t addrs[3];
+    uint32_t words[kDdrLevels][3];
+    unsigned count;
+    bool ready;
+    unsigned curLevel;
+    uint32_t votesOk;
+    uint32_t votesFail;
+};
+
+CpuDdrVoter gDdr = {};
+unsigned gDdrEnable = 1;
 
 struct Window {
     IOMemoryMap *map;
@@ -94,6 +136,159 @@ inline uint32_t lutKHz(uint32_t row) {
     const uint32_t src = row >> 30;
     const uint32_t lval = row & 0xff;
     return src ? kXoKHz * lval : kGpllHalfKHz;
+}
+
+inline uint16_t le16p(const uint8_t *p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+inline uint32_t le32p(const uint8_t *p) {
+    return static_cast<uint32_t>(le16p(p)) | (static_cast<uint32_t>(le16p(p + 2)) << 16);
+}
+
+bool parseCmdDbBcm(const uint8_t *db, size_t bytes, const char *name, bool needUnitWidth, BcmInfo &out) {
+    out = {};
+    if (!db || bytes < 144u || le32p(db + 4) != QCOM_CMD_DB_MAGIC) return false;
+    uint8_t id[8] = {};
+    for (unsigned i = 0; i < 8u && name[i]; ++i) id[i] = static_cast<uint8_t>(name[i]);
+    for (unsigned s = 0; s < 8u; ++s) {
+        const uint8_t *slv = db + 8u + 16u * s;
+        const uint16_t slvId = le16p(slv);
+        if (!slvId) break;
+        if (slvId != 5u) continue;
+        const size_t heads = 144u + le16p(slv + 2);
+        const size_t data = 144u + le16p(slv + 4);
+        const size_t cnt = le16p(slv + 6);
+        if (heads > bytes || cnt * 24u > bytes - heads) return false;
+        for (size_t e = 0; e < cnt; ++e) {
+            const uint8_t *ent = db + heads + 24u * e;
+            bool match = true;
+            for (unsigned i = 0; i < 8u; ++i) {
+                if (ent[i] != id[i]) { match = false; break; }
+            }
+            if (!match) continue;
+            const uint32_t addr = le32p(ent + 16);
+            const size_t auxLen = le16p(ent + 20);
+            const size_t auxOff = data + le16p(ent + 22);
+            if (!addr || (addr & 3u) || auxLen != 8u || auxOff > bytes || auxLen > bytes - auxOff) return false;
+            const uint8_t *aux = db + auxOff;
+            const uint32_t unit = le32p(aux);
+            const uint16_t width = le16p(aux + 4);
+            const uint8_t vcd = aux[6];
+            if (needUnitWidth && (!unit || !width)) return false;
+            out.addr = addr;
+            out.unit = unit;
+            out.width = width;
+            out.vcd = vcd;
+            out.valid = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool initCpuDdrVoter() {
+    if (gDdr.ready) return true;
+    IODeviceMemory *dbMem = IODeviceMemory::withRange(kCmdDbBase, kCmdDbSize);
+    IOMemoryMap *dbMap = dbMem ? dbMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (dbMem) dbMem->release();
+    uint8_t *copy = dbMap ? static_cast<uint8_t *>(IOMallocData(kCmdDbSize)) : nullptr;
+    bool ok = false;
+    if (dbMap && copy) {
+        const uintptr_t dbVa = static_cast<uintptr_t>(dbMap->getVirtualAddress());
+        for (uint32_t off = 0; off < kCmdDbSize; off += 4u) {
+            const uint32_t w = rd32(dbVa, off);
+            memcpy(copy + off, &w, 4u);
+        }
+        const bool haveSh0 = parseCmdDbBcm(copy, kCmdDbSize, "SH0", true, gDdr.sh0);
+        const bool haveMc0 = parseCmdDbBcm(copy, kCmdDbSize, "MC0", true, gDdr.mc0);
+        const bool haveAcv = parseCmdDbBcm(copy, kCmdDbSize, "ACV", false, gDdr.acv);
+        if (haveSh0 && haveMc0) {
+            BcmInfo list[3] = {gDdr.sh0, gDdr.mc0, gDdr.acv};
+            const unsigned busw[3] = {16u, 4u, 0u};
+            const bool fixed[3] = {false, false, true};
+            gDdr.count = haveAcv ? 3u : 2u;
+            for (unsigned j = 0; j < gDdr.count; ++j) {
+                gDdr.addrs[j] = list[j].addr;
+                const bool commit = (j + 1u == gDdr.count) || (list[j].vcd != list[j + 1u].vcd);
+                for (unsigned i = 0; i < kDdrLevels; ++i) {
+                    uint32_t data = commit ? 0x40000000u : 0u;
+                    const uint32_t kbps = kCpuDdrKbps[i];
+                    if (kbps) {
+                        data |= 0x20000000u;
+                        if (fixed[j]) {
+                            if (kbps >= 10687500u) data |= 4u;
+                        } else {
+                            uint64_t peak = (static_cast<uint64_t>(kbps) * list[j].width) / busw[j];
+                            peak = (peak * 1000ULL) / list[j].unit;
+                            const uint32_t vote = peak > 0x3fffULL ? 0x3fffu : (peak ? static_cast<uint32_t>(peak) : 1u);
+                            data |= (vote << 14) | vote;
+                        }
+                    }
+                    gDdr.words[i][j] = data;
+                }
+            }
+            ok = true;
+        }
+    }
+    if (copy) IOFreeData(copy, kCmdDbSize);
+    if (dbMap) dbMap->release();
+    if (!ok) return false;
+
+    IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscBase, kRscSize);
+    gDdr.rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (rscMem) rscMem->release();
+    gDdr.rscVa = gDdr.rscMap ? static_cast<uintptr_t>(gDdr.rscMap->getVirtualAddress()) : 0;
+    gDdr.ready = (gDdr.rscVa != 0);
+    gDdr.curLevel = 0;
+    if (gDdr.ready) {
+        printf("TB710FU cpufreq: DDR BCM voter ready (SH0=%#x MC0=%#x ACV=%#x cnt=%u)\n",
+               gDdr.sh0.addr, gDdr.mc0.addr, gDdr.acv.addr, gDdr.count);
+    }
+    return gDdr.ready;
+}
+
+bool sendCpuDdrVote(unsigned level) {
+    if (!gDdr.ready || !gDdr.rscVa || !gDdr.count || level >= kDdrLevels) return false;
+    const QcomRscLayout layout = qcom_rsc_layout(rd32(gDdr.rscVa, 0u));
+    const uint32_t bit = 1u << kOwnedTcs;
+    const uint32_t own = kRscTcs + kOwnedTcs * layout.tcs_stride;
+
+    const uint32_t irqEn = rd32(gDdr.rscVa, kRscTcs);
+    if (irqEn == UINT32_MAX || (rd32(gDdr.rscVa, kRscTcs + layout.irq_status) & bit) ||
+        rd32(gDdr.rscVa, own + layout.status) != 1u) {
+        ++gDdr.votesFail;
+        return false;
+    }
+
+    QcomRpmhWrite ops[32];
+    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, gDdr.addrs, gDdr.words[level], gDdr.count, ops, 32u);
+    if (!n) { ++gDdr.votesFail; return false; }
+
+    wr32(gDdr.rscVa, kRscTcs, irqEn | bit);
+    for (unsigned i = 0; i < n; ++i) wr32(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
+    bool done = false;
+    for (unsigned i = 0; i < 3000u; ++i) {
+        if ((rd32(gDdr.rscVa, kRscTcs + layout.irq_status) & bit) &&
+            rd32(gDdr.rscVa, own + layout.status) == 1u) {
+            done = true;
+            break;
+        }
+        IODelay(10);
+    }
+    wr32(gDdr.rscVa, own + layout.control, 1u << 16);
+    n = qcom_rpmh_finish(&layout, kOwnedTcs, ops, 32u);
+    for (unsigned i = 0; i < n; ++i) wr32(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
+    wr32(gDdr.rscVa, own + layout.wait_for_cmpl, 0u);
+    wr32(gDdr.rscVa, kRscTcs, (rd32(gDdr.rscVa, kRscTcs) & ~bit) | (irqEn & bit));
+
+    if (done) {
+        gDdr.curLevel = level;
+        ++gDdr.votesOk;
+    } else {
+        ++gDdr.votesFail;
+    }
+    return done;
 }
 
 bool mapWindow(Window &w, uint64_t base) {
@@ -217,6 +412,9 @@ void governorThread(void *, wait_result_t) {
     uint64_t busyNs[kDomains] = {};
     uint32_t changes[kDomains] = {};
     bool fastPoll = false;
+    bool ddrInitTried = false;
+    unsigned ddrDelayTicks = 0;
+    unsigned downDdr = 0;
 
     for (;;) {
         IOSleep(fastPoll ? 8 : 16);
@@ -345,6 +543,38 @@ void governorThread(void *, wait_result_t) {
             }
         }
         IOLockUnlock(gLock);
+
+        // CPU-side LLCC (SH0) + LPDDR5X (MC0) + ACV RPMh BCM dynamic voting (after WCN rails settle).
+        if (gDdrEnable) {
+            if (!ddrInitTried) {
+                if (++ddrDelayTicks >= 900u) { /* ~15s after governor start */
+                    ddrInitTried = true;
+                    initCpuDdrVoter();
+                }
+            }
+            if (gDdr.ready) {
+                unsigned wantDdr = 0u;
+                if (framing || maxPBusy >= 500u) {
+                    wantDdr = kDdrLevels - 1u;
+                } else if (maxPBusy >= 200u) {
+                    wantDdr = 3u + static_cast<unsigned>((maxPBusy - 200u) * (kDdrLevels - 4u) / 300u);
+                    if (wantDdr >= kDdrLevels) wantDdr = kDdrLevels - 1u;
+                } else if (maxPBusy >= 80u || busy[0] >= 500u) {
+                    wantDdr = 2u;
+                }
+                if (wantDdr > gDdr.curLevel) {
+                    downDdr = 0u;
+                    sendCpuDdrVote(wantDdr);
+                } else if (wantDdr < gDdr.curLevel) {
+                    if (++downDdr >= (fastPoll ? 24u : 12u)) {
+                        downDdr = 0u;
+                        sendCpuDdrVote(wantDdr);
+                    }
+                } else {
+                    downDdr = 0u;
+                }
+            }
+        }
 
         if (winNs >= 10000000000ull) {
             for (unsigned d = 0; d < kDomains; ++d) {

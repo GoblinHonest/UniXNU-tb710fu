@@ -1229,7 +1229,7 @@ void btWorker(void *, wait_result_t)
             idleTicks = 0;
         } else {
             ++idleTicks;
-            IOSleep(idleTicks < 20u ? 1u : (idleTicks < 80u ? 4u : 15u));
+            IOSleep(idleTicks < 40u ? 1u : 4u);
         }
     }
 }
