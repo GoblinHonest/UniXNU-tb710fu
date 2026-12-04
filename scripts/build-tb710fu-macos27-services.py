@@ -207,9 +207,79 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         f'static const uint16_t tb710fu_eth_slot_diversity[{len(eth_slots)}] = {{ {eth_divs} }};\n'
     )
 
+    # Patch NativeKeyStoreEvents.cpp at build time (never editing the pinned submodule)
+    # with macOS 26C5035r AKS selector completion and per-user keybag handling (ported
+    # from UniXNU-caihong PadKeyStoreDeviceState.inc & PadKeyStoreConfiguration.inc).
+    orig_aks = (aks_dir / 'NativeKeyStoreEvents.cpp').read_text()
+    aks_noop_anchor = 'case 0: case 4: case 5: case 9: case 12: case 13: case 26: case 27: case 55: case 101: case 102: case kSelCacheFlow:'
+    aks_state_anchor = '        case kSelExtendedDeviceState: {\n            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }\n'
+    aks_default_anchor = '        default: break;\n        }\n        native_aks_call(selector, (int32_t)rc);'
+    for label, anchor in (('noop', aks_noop_anchor), ('device_state', aks_state_anchor), ('default', aks_default_anchor)):
+        if orig_aks.count(anchor) != 1:
+            raise SystemExit(f'NativeKeyStoreEvents.cpp {label} anchor changed')
+    patched_aks = orig_aks.replace(
+        aks_noop_anchor,
+        'case 0: case 4: case 5: case 8: case 9: case 12: case 13: case 26: case 27: case 32: case 55: case 100: case 101: case kSelCacheFlow:',
+        1,
+    ).replace(
+        aks_state_anchor,
+        '        case kSelExtendedDeviceState: {\n'
+        '            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }\n'
+        '            if (args->scalarInputCount == 1 && args->scalarInput) {\n'
+        '                const int32_t handle = static_cast<int32_t>(args->scalarInput[0]);\n'
+        '                if (handle != 0 && handle != -2 && handle != -3) {\n'
+        '                    rc = kIOReturnNotFound;\n'
+        '                    break;\n'
+        '                }\n'
+        '            }\n',
+        1,
+    ).replace(
+        aks_default_anchor,
+        '        case 31: {\n'
+        '            if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0 ||\n'
+        '                args->structureInputSize != 0 || args->structureInputDescriptor) {\n'
+        '                rc = kIOReturnBadArgument;\n'
+        '                break;\n'
+        '            }\n'
+        '            static constexpr uint8_t emptyCfg[] = {0x31, 0x00};\n'
+        '            rc = writeOutput(args, emptyCfg, sizeof(emptyCfg));\n'
+        '            break;\n'
+        '        }\n'
+        '        case 102:\n'
+        '            __atomic_store_n(&sNotifyStateArmed, 1u, __ATOMIC_RELEASE);\n'
+        '            args->scalarOutputCount = 0;\n'
+        '            rc = kIOReturnSuccess;\n'
+        '            break;\n'
+        '        case 103:\n'
+        '            if (args->scalarOutputCount < 1 || !args->scalarOutput) { rc = kIOReturnBadArgument; break; }\n'
+        '            args->scalarOutput[0] = __atomic_load_n(&sNotifyStateArmed, __ATOMIC_ACQUIRE);\n'
+        '            args->scalarOutputCount = 1;\n'
+        '            rc = kIOReturnSuccess;\n'
+        '            break;\n'
+        '        case 107:\n'
+        '            if (args->scalarInputCount != 0 || args->scalarOutputCount != 1 || !args->scalarOutput) { rc = kIOReturnBadArgument; break; }\n'
+        '            args->scalarOutput[0] = 0;\n'
+        '            rc = kIOReturnSuccess;\n'
+        '            break;\n'
+        '        default: break;\n'
+        '        }\n'
+        '        native_aks_call(selector, (int32_t)rc);',
+        1,
+    )
+    aks_cls_anchor = 'class AppleKeyStoreUserClient final : public IOUserClient {'
+    if patched_aks.count(aks_cls_anchor) != 1:
+        raise SystemExit('NativeKeyStoreEvents.cpp class anchor changed')
+    patched_aks = patched_aks.replace(
+        aks_cls_anchor,
+        'static uint32_t sNotifyStateArmed = 0;\n' + aks_cls_anchor,
+        1,
+    )
+    gen_aks = output / 'NativeKeyStoreEvents.cpp'
+    gen_aks.write_text(patched_aks)
+
     includes = [output, aks_dir, aes_dir, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
     sources = [
-        (aks_dir / 'NativeKeyStoreEvents.cpp', []),
+        (gen_aks, []),
         (gen_aes, ['-DNATIVE_AES_DARWIN26=1']),
         (device / 'package/AppleKeyStoreHooks.cpp', []),
         (device / 'package/Tb710fuEthernet.cpp', []),

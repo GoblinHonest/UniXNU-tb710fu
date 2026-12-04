@@ -84,6 +84,73 @@ clean_stale_network_interfaces(proc_t p, user_addr_t scratch)
     printf("TB710FU boot-policy: removed stale NetworkInterfaces.plist (Tb710fuEthernet -> en0 WifiNet) status=%d\n", uerr);
 }
 
+static const char bt_power_agent_plist[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    "<plist version=\"1.0\"><dict>\n"
+    "<key>Label</key><string>org.unixnu.tb710fu.bt-power</string>\n"
+    "<key>LimitLoadToSessionType</key><array><string>LoginWindow</string><string>Aqua</string></array>\n"
+    "<key>ProgramArguments</key><array>\n"
+    "<string>/bin/sh</string><string>-c</string>\n"
+    "<string>i=0; while [ ! -c /dev/cu.BLTH ] &amp;&amp; [ $i -lt 40 ]; do /bin/sleep 1; i=$((i+1)); done; "
+    "[ -c /dev/cu.BLTH ] &amp;&amp; /usr/bin/osascript -l JavaScript -e "
+    "'ObjC.import(\"IOBluetooth\"); ObjC.bindFunction(\"IOBluetoothPreferenceSetControllerPowerState\",[\"void\",[\"int\"]]); $.IOBluetoothPreferenceSetControllerPowerState(1);'</string>\n"
+    "</array>\n"
+    "<key>RunAtLoad</key><true/>\n"
+    "</dict></plist>\n";
+
+static void
+install_bt_power_agent(proc_t p, user_addr_t scratch)
+{
+    unsigned bt = 0;
+    if (!PE_parse_boot_argn("bt", &bt, sizeof(bt)) || bt < 4u) {
+        return;
+    }
+    int32_t result = 0;
+    const char *dir = "/Library/LaunchAgents";
+    const char *path = "/Library/LaunchAgents/org.unixnu.tb710fu.bt-power.plist";
+    if (copyout(dir, scratch, strlen(dir) + 1) == 0) {
+        struct mkdir_args md = { .path = scratch, .mode = 0755 };
+        (void)mkdir(p, &md, &result);
+    }
+    if (copyout(path, scratch, strlen(path) + 1) != 0) {
+        return;
+    }
+    struct open_args op = {
+        .path = scratch,
+        .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+        .mode = 0644,
+    };
+    int err = open(p, &op, &result);
+    if (err != 0 || result < 0) {
+        printf("TB710FU boot-policy: bt-power agent open failed (%d)\n", err);
+        return;
+    }
+    int fd = result;
+    size_t total = strlen(bt_power_agent_plist);
+    for (size_t sent = 0; sent < total;) {
+        size_t piece = total - sent < 0x1f0 ? total - sent : 0x1f0;
+        if (copyout(bt_power_agent_plist + sent, scratch + 0x200, piece) != 0) {
+            break;
+        }
+        struct write_args wr = { .fd = fd, .cbuf = scratch + 0x200, .nbyte = piece };
+        user_ssize_t written = 0;
+        if (write(p, &wr, &written) != 0 || written != (user_ssize_t)piece) {
+            break;
+        }
+        sent += piece;
+    }
+    struct fchown_args owner = { .fd = fd, .uid = 0, .gid = 0 };
+    (void)fchown(p, &owner, &result);
+    struct fchmod_args mode = { .fd = fd, .mode = 0644 };
+    (void)fchmod(p, &mode, &result);
+    struct fsync_args sync = { .fd = fd };
+    (void)fsync(p, &sync, &result);
+    struct close_args cl = { .fd = fd };
+    (void)sys_close(p, &cl, &result);
+    printf("TB710FU boot-policy: installed bt-power LaunchAgent (%zu bytes)\n", total);
+}
+
 volatile int tb710fu_watchdog_policy_status = -1;
 
 static int
@@ -150,6 +217,7 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     probe_path(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS");
     probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
     clean_stale_network_interfaces(p, scratch);
+    install_bt_power_agent(p, scratch);
 
     if (!enabled && !jobs[0]) {
         tb710fu_watchdog_policy_status = 0;

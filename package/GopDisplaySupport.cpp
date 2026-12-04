@@ -39,6 +39,9 @@ volatile uint64_t gTransfers;
 volatile uint64_t gRetirements;
 volatile uint64_t gVsyncSends;
 volatile uint64_t gVsyncDelivered;
+volatile uint64_t gVsyncObs[6];
+volatile unsigned gVsyncObsHz;
+volatile uint64_t gRelbufDelivered;
 volatile uint64_t gHotplugSends;
 volatile uint64_t gSwapInfoSends;
 volatile uint64_t gSwapInfoDelivered;
@@ -1036,13 +1039,18 @@ extern "C" void tb710fu_gop_display_report(void)
      * one - where each submitted swap stopped inside the lifecycle below. */
     printf("TB710FU GopDisplay: disp clients=%llu frames=%llu transfers=%llu retire=%llu "
            "vsync_send=%llu vsync_deliv=%llu rejected=%llu hotplug=%llu swapinfo=%llu/%llu "
-           "guards=%llu\n",
+           "relbuf=%llu guards=%llu vsync_obs=%u:%llu/%llu/%llu/%llu/%llu/%llu\n",
            (unsigned long long)gClientEntries, (unsigned long long)gFrames,
            (unsigned long long)gTransfers, (unsigned long long)gRetirements,
            (unsigned long long)gVsyncSends, (unsigned long long)gVsyncDelivered,
            (unsigned long long)gRejectedSurfaces, (unsigned long long)gHotplugSends,
            (unsigned long long)gSwapInfoSends, (unsigned long long)gSwapInfoDelivered,
-           (unsigned long long)gGuardHits);
+           (unsigned long long)gRelbufDelivered,
+           (unsigned long long)gGuardHits,
+           (unsigned)gVsyncObsHz,
+           (unsigned long long)gVsyncObs[0], (unsigned long long)gVsyncObs[1],
+           (unsigned long long)gVsyncObs[2], (unsigned long long)gVsyncObs[3],
+           (unsigned long long)gVsyncObs[4], (unsigned long long)gVsyncObs[5]);
     printf("TB710FU GopDisplay: swap validated=%u kicks=%u inflight=%u notready=%u nohead=%u "
            "latchbusy=%u fence=%u copy=%u blank=%u flips=%u latches=%u retires=%u slow=%u "
            "maxus=%u totalus=%u depth=%u\n",
@@ -1175,8 +1183,8 @@ extern "C" bool native_legacy_set_refresh_properties(void *display)
 
 extern "C" void native_legacy_vsync_observed(unsigned event, unsigned hz)
 {
-    (void)event;
-    (void)hz;
+    if (event < 6u) gVsyncObs[event] = gVsyncObs[event] + 1u;
+    if (hz) gVsyncObsHz = hz;
 }
 
 extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)
@@ -1227,6 +1235,7 @@ extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)
         if (swapID) {
             const uint64_t now = mach_absolute_time();
             relbuf(display, swapID, now, now);
+            gRelbufDelivered = gRelbufDelivered + 1;
         }
     }
 }
