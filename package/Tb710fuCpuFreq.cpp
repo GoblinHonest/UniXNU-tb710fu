@@ -112,8 +112,8 @@ Levels gLevels[kDomains], gL3Levels;
 unsigned gMode = 4;
 uint32_t gCapKHz = 0;
 uint32_t gFloorKHz = 0;
-unsigned gFrameMs = 64;
-unsigned gFramePct = 30;
+unsigned gFrameMs = 80;
+unsigned gFramePct = 35;
 IOLock *gLock = nullptr;
 unsigned gStarted = 0;
 volatile uint32_t gStage = 0;
@@ -450,7 +450,7 @@ void governorThread(void *, wait_result_t) {
         winNs += ns;
 
         uint64_t maxPBusy = 0;
-        const unsigned downHold = fastPoll ? 6u : 4u;
+        const unsigned downHold = (!framing && !fastPoll) ? 3u : (fastPoll ? 6u : 4u);
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
             gCurBusyPm[d] = static_cast<uint32_t>(busy[d]);
@@ -477,7 +477,7 @@ void governorThread(void *, wait_result_t) {
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
             if (framing) {
-                const unsigned floorPct = (d > 0 && busy[d] >= 300) ? (gFramePct > 60u ? gFramePct : 60u) : gFramePct;
+                const unsigned floorPct = (d > 0 && busy[d] >= 150) ? (gFramePct > 65u ? gFramePct : 65u) : gFramePct;
                 while (want + 1 < l.count &&
                        static_cast<uint64_t>(l.khz[want]) * 100 < static_cast<uint64_t>(l.khz[l.count - 1]) * floorPct) {
                     ++want;

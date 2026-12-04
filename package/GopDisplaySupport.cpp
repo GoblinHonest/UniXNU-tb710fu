@@ -640,9 +640,9 @@ extern "C" void native_legacy_mode_observed(unsigned which, uint32_t first, uint
 
 extern "C" void native_legacy_pm_observed(unsigned event, IOReturn status, unsigned long ordinal)
 {
-    (void)event;
-    (void)status;
-    (void)ordinal;
+    if ((event == 4u || event == 5u) && status == kIOReturnSuccess) {
+        native_legacy_power_transition(ordinal != 0);
+    }
 }
 
 extern "C" void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx,

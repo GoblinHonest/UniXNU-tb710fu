@@ -24,8 +24,65 @@ static const char policy_head[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>";
-static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
+static const char policy_watchdogd[] =
+    "<key>com.apple.watchdogd</key><true/>"
+    "<key>com.apple.lskdd</key><true/>"
+    "<key>com.apple.CSCSupportd</key><true/>"
+    "<key>com.apple.mdmclient.daemon.runatboot</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
+
+static void
+clean_stale_network_interfaces(proc_t p, user_addr_t scratch)
+{
+    unsigned wifi = 0;
+    if (!PE_parse_boot_argn("wifi", &wifi, sizeof(wifi)) || wifi < 5u) {
+        return;
+    }
+    const char *plist = "/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist";
+    int32_t result = 0;
+    if (copyout(plist, scratch, strlen(plist) + 1) != 0) {
+        return;
+    }
+    struct open_args op = { .path = scratch, .flags = O_RDONLY, .mode = 0 };
+    if (open(p, &op, &result) != 0 || result < 0) {
+        return;
+    }
+    int fd = result;
+    char buf[2048];
+    struct read_args rd = { .fd = fd, .cbuf = scratch + 0x200, .nbyte = sizeof(buf) - 1 };
+    user_ssize_t nread = 0;
+    int rerr = read(p, &rd, &nread);
+    struct close_args cl = { .fd = fd };
+    (void)sys_close(p, &cl, &result);
+    if (rerr != 0 || nread <= 0) {
+        return;
+    }
+    if ((size_t)nread >= sizeof(buf)) {
+        nread = (user_ssize_t)(sizeof(buf) - 1);
+    }
+    if (copyin(scratch + 0x200, buf, (size_t)nread) != 0) {
+        return;
+    }
+    buf[nread] = '\0';
+    const char *needle = "Tb710fuEthernet";
+    const size_t nlen = strlen(needle);
+    int found = 0;
+    for (size_t i = 0; i + nlen <= (size_t)nread; ++i) {
+        if (memcmp(buf + i, needle, nlen) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        return;
+    }
+    if (copyout(plist, scratch, strlen(plist) + 1) != 0) {
+        return;
+    }
+    struct unlink_args ua = { .path = scratch };
+    int uerr = unlink(p, &ua, &result);
+    printf("TB710FU boot-policy: removed stale NetworkInterfaces.plist (Tb710fuEthernet -> en0 WifiNet) status=%d\n", uerr);
+}
 
 volatile int tb710fu_watchdog_policy_status = -1;
 
@@ -92,6 +149,7 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     /* Non-fatal P0-5 diagnostic: verify Preboot & Cryptexes/OS visibility before launchd. */
     probe_path(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS");
     probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
+    clean_stale_network_interfaces(p, scratch);
 
     if (!enabled && !jobs[0]) {
         tb710fu_watchdog_policy_status = 0;

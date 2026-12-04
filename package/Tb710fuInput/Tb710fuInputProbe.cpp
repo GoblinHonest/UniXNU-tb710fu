@@ -1580,6 +1580,24 @@ extern "C" void tb710fu_input_type(const char *text)
                 mod = 0x02u; code = 0x2Du;
             } else if (c == '.') {
                 code = 0x37u;
+            } else if (c == '/') {
+                code = 0x38u;
+            } else if (c == '=') {
+                code = 0x2Eu;
+            } else if (c == '+') {
+                mod = 0x02u; code = 0x2Eu;
+            } else if (c == ';') {
+                code = 0x33u;
+            } else if (c == ':') {
+                mod = 0x02u; code = 0x33u;
+            } else if (c == '\'') {
+                code = 0x34u;
+            } else if (c == '"') {
+                mod = 0x02u; code = 0x34u;
+            } else if (c == '~') {
+                mod = 0x02u; code = 0x35u;
+            } else if (c == '|') {
+                mod = 0x02u; code = 0x31u;
             } else if (c == '@') {
                 mod = 0x02u; code = 0x1Fu;
             } else if (c == '!') {
