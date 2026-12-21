@@ -3,10 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       stage:
-        description: Native compiler/linker check first; prelink also adds the original macOS kernelcache closure
+        description: Prelink builds the native kernel and the strict macOS fileset in one job
         type: choice
-        options: [native, prelink, ufs-source, ufs-bridges, ufs-integrated]
-        default: native
+        options: [prelink, native, ufs-source, ufs-bridges, ufs-integrated]
+        default: prelink
 permissions:
   contents: read
 concurrency:
@@ -36,6 +36,13 @@ jobs:
           ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
           path: .work/UniXNU
           persist-credentials: false
+      - name: Check out the pinned official Adreno740 R16 driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/Adreno740
+          ref: fabdf173f4de125f4e5d09c961539658694e95f6
+          path: .work/Adreno740
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.13'
@@ -48,6 +55,11 @@ jobs:
           python3 scripts/check_usb_cdc_hardware.py
           python3 scripts/check_usb_cdc_transport.py
           python3 scripts/check_boot_mark_names.py
+      - name: Exercise the battery codec and USB-C port manager
+        run: |
+          python3 scripts/check-tb710fu-power-host.py
+          clang++ -std=c++17 -Wall -Wextra -Werror tests/tb710fu_ucsi_test.cpp -o "${RUNNER_TEMP}/tb710fu-ucsi-test"
+          "${RUNNER_TEMP}/tb710fu-ucsi-test"
       - name: Restore Homebrew bottle cache
         id: restore-brew
         continue-on-error: true
@@ -191,11 +203,14 @@ jobs:
           path: .work/UniXNU/out/ipsw/*/kernelcache.decompressed
           key: ${{ steps.cache-key.outputs.ipsw-key }}
           fail-on-cache-miss: false
-      - name: Prelink the macOS 27 kernelcache closure
+      - name: Strictly prelink the native kernel from this job
         if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/ci_kernel.py prelink
+      - name: Build TB710FU CoreAudio HAL speaker plugin
+        if: (inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated') && hashFiles('scripts/build-tb710fu-audio-hal.py') != ''
+        run: python3 scripts/build-tb710fu-audio-hal.py .work/artifacts/audio-hal arm64e-apple-macos15.0
       - name: Save the verified macOS kernelcache input
         if: success() && (inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated') && steps.restore-kernelcache.outputs.cache-hit != 'true'
         continue-on-error: true

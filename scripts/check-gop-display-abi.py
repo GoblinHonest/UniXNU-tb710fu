@@ -112,6 +112,7 @@ def check_fixture(fixture):
     for label, slot in methods.items():
         assert label in fixture['names'], f'{label}: named slot has no reviewed name'
 
+    prototypes = fixture.get('prototypes', {})
     names = fixture['names']
     for base, (name, suffix) in names.items():
         if base in methods:
@@ -119,7 +120,8 @@ def check_fixture(fixture):
         else:
             assert base.startswith('opaque'), f'{base}: unreviewed name key'
             slot = int(base[len('opaque'):])
-        mangled = f'_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
+        cv = 'K' if prototypes.get(base, '').endswith(' const') else ''
+        mangled = f'_ZN{cv}25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
         assert discriminator(mangled) == slots[slot][1], f'{base}: reviewed name has slot {slot} diversity'
 
     display, request = fixture['display'], fixture['request']
@@ -130,6 +132,13 @@ def check_fixture(fixture):
     assert request['dims'] < request['surfaces'] < request['next'] < request['prev'], 'request tail order'
     assert all(offset < INSTANCE_SIZE for offset in (display['width'], display['height'],
                                                     display['head'], display['current'])), 'display offsets'
+
+    # WindowServer's 27.3 luminance fields are packed and precede the swap-info payload.
+    assert request['brightness_flag'] == 0x3b4 and request['brightness_nits'] == 0x3be, 'swap luminance layout'
+    assert request['brightness_nits'] + 8 <= request['swap_info_a'], 'swap luminance exceeds record bounds'
+    swap_slot = methods['swap_submit']
+    swap_submit = '_ZN19IOMobileFramebuffer11swap_submitEP12IOMFBSwapRecP12IOUserClientPj'
+    assert swap_slot == 284 and slots[swap_slot][1] == discriminator(swap_submit), 'swap_submit call ABI'
 
     checks = fixture['checks']
     assert len(checks) == len(SURFACE_FIELDS), 'one check stub per IOSurface accessor'

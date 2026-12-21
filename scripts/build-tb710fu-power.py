@@ -40,7 +40,7 @@ def reported(path):
 RECORD_C = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
 RECORD_CPP = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 C_SOURCES = [PACKAGE / 'Tb710fuBattmgr.c']
-CPP_SOURCES = [PACKAGE / 'Tb710fuBattery.cpp']
+CPP_SOURCES = [PACKAGE / 'Tb710fuBattery.cpp', PACKAGE / 'Tb710fuSmc.cpp']
 TARGET = 'arm64e-apple-ios27.0'
 
 
@@ -204,7 +204,7 @@ def main():
         'framework_revision': revision,
         'objects': {obj.name: sha(obj) for obj in objects},
         'sources': {reported(path): sha(path) for path in C_SOURCES + CPP_SOURCES +
-                    [PACKAGE / 'Tb710fuBattmgr.h', PACKAGE / 'Tb710fuPowerLink.h']},
+                    [PACKAGE / 'Tb710fuBattmgr.h', PACKAGE / 'Tb710fuPowerLink.h', PACKAGE / 'QcomUcsi.h']},
         'compile_commands_sha256': {name: hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
                                     for name, cmd in commands.items()},
         'codec_host_checks': 'scripts/check-tb710fu-power-host.py',

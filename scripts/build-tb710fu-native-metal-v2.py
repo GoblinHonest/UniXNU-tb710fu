@@ -2,9 +2,10 @@
 """Build & audit arm64e NativeAdrenoMetalV2.bundle (zero Vulkan / zero Turnip / zero m2v) for TB710FU.
 
 Provenance:
-- Userland Metal stack: external/NativeMetal (UniXNU/NativeMetal@60f4f9f, feat/a740-bringup)
+- Userland Metal stack: UniXNU/NativeMetal (external/NativeMetal)
+- A7xx Mesa IR3 silicon errata: patches/mesa/opd2404-a7xx-ir3-quirks.patch (breezeczz/UniXNU-caihong@53670d21)
 - Link & PAC contract: UniXNU/NativeMetal@e4f9257:scripts/build-native-metal-v2.py +
-  UniXNU/UniXNU@0c1bac3d:scripts/rust-pac-rewrite.py
+  scripts/rust-pac-rewrite.py (UniXNU/UniXNU@f383c9fa, arm64e jump-table PAC fix c5e49246)
 - Compiler-only Mesa 85fda3b36405 archives: UniXNU/UniXNU@0c1bac3d:scripts/build-air-nir-ios.py
   (11 static NIR/IR3 compiler archives; zero src/vulkan/** or libvulkan_freedreno.dylib).
 - Addon container: UniXNU/UniXNU@0c1bac3d:scripts/make-gpu-addon.py (NGPUADD2).
@@ -23,6 +24,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+NATIVE_METAL_COMMIT = "db624fa171b0a414a6fd400b20a479749941d123"
 EXPECTED_MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
 TRIPLE = "arm64e-apple-macos27.0"
 RUST_TRIPLE = "arm64e-apple-darwin"
@@ -32,6 +34,48 @@ MESA_COMPILER_PATCHES = (
     "patches/mesa/ir3-darwin-build-id.patch",
     "patches/mesa/ir3-portable-asm-roundtrip.patch",
     "patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch",
+)
+
+# Mainline handles GMEM selection, CoreImage arguments, submit locking, viewport
+# and VFD caching. The AIR and texture-view changes are rebased together in 0023.
+DEVICE_NATIVE_METAL_PATCHES = (
+    "patches/native-metal/0001-reflect-air-stage-input-attributes.patch",
+    "patches/native-metal/0002-vfd-convert-int-vertex-attr-to-float-stage-in.patch",
+    "patches/native-metal/0003-a750-use-late-z-for-fs-kill-draws.patch",
+    "patches/native-metal/0004-universal-high-refresh-rate-displaylink-unlock.patch",
+    "patches/native-metal/0006-a750-fix-fs-prefetch-ij-write-disable.patch",
+    "patches/native-metal/0008-refresh-recycled-video-surfaces.patch",
+    "patches/native-metal/0014-skip-ubwc-pool-zero-for-private-rt.patch",
+    "patches/native-metal/0022-air-cache-store.patch",
+    "patches/native-metal/0023-native-metal-main-tb710fu.patch",
+    "patches/native-metal/0024-raw-integer-vfd-conversion.patch",
+    "patches/native-metal/0025-cpu-profile-scope.patch",
+    "patches/native-metal/0026-batch-vertex-reads.patch",
+    "patches/native-metal/0027-a750-indexed-indirect-runs.patch",
+    "patches/native-metal/0028-account-for-inline-fb-loads.patch",
+    "patches/native-metal/0029-iosurface-empty-geom-recovery.patch",
+    "patches/native-metal/0030-a750-size-vsc-for-active-binning-mode.patch",
+    "patches/native-metal/0031-a750-allocate-vsc-on-demand.patch",
+    "patches/native-metal/0032-deduplicate-indirect-read-stages.patch",
+    "patches/native-metal/0033-reclaim-idle-small-buffers.patch",
+    "patches/native-metal/0034-share-live-shader-scratch.patch",
+    "patches/native-metal/0035-reclaim-shader-scratch-on-pressure.patch",
+    "patches/native-metal/0036-reuse-clean-indirect-state.patch",
+    "patches/native-metal/0037-a750-gmem-fusion-d32s8-ubwc-dead-store-and-ds-clear-seam.patch",
+    "patches/native-metal/0038-a750-flat-tls-per-draw-sds-dedup.patch",
+    "patches/native-metal/0040-objc-arena-vertex-va-async-upload-and-tex-dirty-masks.patch",
+    "patches/native-metal/0041-objc-async-readonly-shadow-sync-and-ws-offload.patch",
+    "patches/native-metal/0042-objc-skip-ws-capture-sync-during-scanout.patch",
+    "patches/native-metal/0043-objc-prefault-iosurface-before-bo-import.patch",
+    "patches/native-metal/0044-objc-lockfree-nonpurgeable-buffer-contents.patch",
+    "patches/native-metal/0045-metal-plan-incremental-fused-gmem-budget.patch",
+    "patches/native-metal/0046-objc-small-buffer-view-pool-and-arc-hotpath.patch",
+    "patches/native-metal/0047-metal-plan-blit-byte-range-hazards-and-ro-ds-skip.patch",
+    "patches/native-metal/0048-a750-small-cp-memcpy-coalesce.patch",
+)
+
+DEVICE_MESA_COMPILER_PATCHES = (
+    "patches/mesa/opd2404-a7xx-ir3-quirks.patch",
 )
 
 # Strictly compiler-only Mesa static archives (zero Vulkan ICD / zero Turnip).
@@ -143,7 +187,7 @@ def resolve_macos_tools(framework: Path) -> dict[str, str]:
     require(bool(objcopy), "llvm-objcopy not found (brew install llvm)")
     codesign = find_tool("codesign", ("/usr/bin/codesign",))
     require(bool(codesign), "codesign not found")
-    pac_rewriter = framework / "scripts/rust-pac-rewrite.py"
+    pac_rewriter = Path(__file__).resolve().with_name("rust-pac-rewrite.py")
     require(pac_rewriter.is_file(), f"Missing {pac_rewriter}")
 
     return {
@@ -233,9 +277,13 @@ def prepare_mesa_compiler_archives(framework: Path, mesa_src: Path, mesa_build: 
         run(["git", "-C", mesa_src, "read-tree", "-mu", "HEAD"])
         run(["git", "-C", mesa_src, "reset", "--quiet", "--hard", commit])
 
-    # Apply ONLY the 4 pure-compiler patches (zero Turnip/Vulkan patches).
-    for rel_patch in MESA_COMPILER_PATCHES:
-        patch_path = framework / rel_patch
+    # Apply ONLY the 4 official pure-compiler patches plus the A7xx IR3 silicon errata patch
+    # (zero Turnip/Vulkan patches).
+    device_root = Path(__file__).resolve().parents[1]
+    patch_paths = [framework / rel for rel in MESA_COMPILER_PATCHES] + [
+        device_root / rel for rel in DEVICE_MESA_COMPILER_PATCHES
+    ]
+    for patch_path in patch_paths:
         require(patch_path.is_file(), f"Missing Mesa compiler patch: {patch_path}")
         already = subprocess.run(
             ["git", "-C", str(mesa_src), "apply", "--reverse", "--check", str(patch_path)],
@@ -375,9 +423,30 @@ def build_native_metal_v2(
     publish: bool,
     budget_bytes: int,
 ) -> dict:
+    driver_rev = capture(["git", "-C", source, "rev-parse", "HEAD"])
+    driver_subdir = capture(["git", "-C", source, "rev-parse", "--show-prefix"])
+    require(driver_rev == NATIVE_METAL_COMMIT and driver_subdir == "",
+            f"Expected NativeMetal root at {NATIVE_METAL_COMMIT}, got {driver_rev}:{driver_subdir}")
+    dirty = capture(["git", "-C", source, "status", "--porcelain", "--untracked-files=all", "--", "."])
+    require(not dirty, f"NativeMetal checkout has local changes:\n{dirty}")
+
     tools = resolve_macos_tools(framework)
     prepare_mesa_compiler_archives(framework, mesa_src, mesa_build, tools)
 
+    work.mkdir(parents=True, exist_ok=True)
+
+    device_root = Path(__file__).resolve().parents[1]
+    patches = [device_root / rel for rel in DEVICE_NATIVE_METAL_PATCHES]
+    for patch in patches:
+        require(patch.is_file(), f"Missing NativeMetal patch: {patch}")
+    source_view = work / "PadNativeMetal"
+    if source_view.exists():
+        shutil.rmtree(source_view)
+    shutil.copytree(source, source_view, ignore=shutil.ignore_patterns(".git", "target"))
+    for patch in patches:
+        run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
+        run(["git", "apply", "--no-index", patch], cwd=source_view)
+    source = source_view
     objc_dir = source / "objc/NativeAdrenoMetalV2"
     pm4_dir = source / "cpp/pm4-a740"
     air_dir = source / "cpp/air-to-nir"
@@ -388,8 +457,10 @@ def build_native_metal_v2(
     for req in (rust_manifest, schema_inc, pac_c, mm_file):
         require(req.exists(), f"Missing NativeMetal input: {req}")
 
-    driver_rev = capture(["git", "-C", source, "rev-parse", "HEAD"]) if (source / ".git").exists() else "unknown"
-    work.mkdir(parents=True, exist_ok=True)
+    schema_test = work / "schema_layout_test"
+    run([tools["clang++"], "-std=c++20", "-isysroot", tools["sdk"], "-I", schema_inc,
+         source / "schema/tests/schema_layout_test.cpp", "-o", schema_test])
+    run([schema_test])
     obj_dir = work / "objs"
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
@@ -400,7 +471,7 @@ def build_native_metal_v2(
     cargo_target = work / "cargo-target"
     run(
         [
-            tools["cargo"], "+1.98.0", "build", "--release",
+            tools["cargo"], "+1.98.0", "build", "--locked", "--release",
             "-Z", "build-std=std,panic_unwind",
             "--target", RUST_TRIPLE,
             "--manifest-path", rust_manifest,
@@ -424,7 +495,7 @@ def build_native_metal_v2(
     )
 
     # 3. Compile RustPacBoundary.c, cpp/pm4-a740, cpp/air-to-nir, and NativeAdrenoMetalV2.mm
-    common_flags = ["-target", TRIPLE, "-isysroot", tools["sdk"], "-O2", "-g", "-DNDEBUG=1", "-fstack-protector-strong"]
+    common_flags = ["-target", TRIPLE, "-isysroot", tools["sdk"], "-O3", "-g", "-DNDEBUG=1", "-fstack-protector-strong"]
     pac_obj = obj_dir / "RustPacBoundary.o"
     jobs: list[tuple[list[str | Path], Path]] = [
         ([tools["clang"], *common_flags, "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", pac_c, "-o", pac_obj], pac_obj)
@@ -485,6 +556,14 @@ def build_native_metal_v2(
                 obj,
             )
         )
+
+    mm_text = mm_file.read_text(encoding="utf-8")
+    for marker in ('const SEL addArgsSel = sel_registerName("additionalCompilerArguments")',
+                   'const SEL extraSel = sel_registerName("additionalCompilerArguments")',
+                   'const BOOL videoPool =', 'const BOOL needsCoreImageHeaders =',
+                   'const BOOL wantsCiHeader =', '- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:',
+                   '- (id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithLayout:'):
+        require(mm_text.count(marker) == 1, f"Expected one NativeMetal implementation of {marker}")
 
     objc_obj = obj_dir / "NativeAdrenoMetalV2.o"
     jobs.append(
@@ -571,7 +650,11 @@ def build_native_metal_v2(
         "board": "tb710fu",
         "chip_id": "0x43051401",
         "driver": "NativeAdrenoMetalV2",
+        "driver_repository": "https://github.com/UniXNU/NativeMetal",
+        "driver_subdir": driver_subdir,
         "driver_rev": driver_rev,
+        "driver_patches": {rel: sha256_file(device_root / rel) for rel in DEVICE_NATIVE_METAL_PATCHES},
+        "driver_patch_sha256": sha256_file(patches[0]),
         "target": "macos27",
         "mesa_compiler_commit": EXPECTED_MESA_COMMIT,
         "m2v_runtime": False,
@@ -627,7 +710,7 @@ def build_native_metal_v2(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--source", type=Path, default=Path("external/NativeMetal"), help="NativeMetal submodule checkout")
+    ap.add_argument("--source", type=Path, default=Path("external/NativeMetal"), help="Clean checkout of the pinned UniXNU/NativeMetal commit")
     ap.add_argument("--framework", type=Path, default=Path(".work/UniXNU"), help="Pinned UniXNU framework checkout")
     ap.add_argument("--mesa-src", type=Path, default=Path(".work/mesa-src"), help="Mesa 85fda3b36405 sparse checkout")
     ap.add_argument("--mesa-build", type=Path, default=Path(".work/mesa-compiler-macos27"), help="Mesa compiler-only arm64e build dir")

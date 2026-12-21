@@ -115,8 +115,9 @@ static int snapshot_build(struct cfg80211_registered_device *rdev) {
   list_for_each_entry(entry, &rdev->bss_list, list) {
     const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);
     if (!ies || !entry->pub.channel) continue;
-    if (count == 256 || ies->len > 7800 || memory + sizeof(struct bss_snapshot) + ies->len + 192 > 512 * 1024) {
-      result = -ENOBUFS; break;
+    if (ies->len > 7800) continue; /* skip single oversized BSS instead of aborting the whole scan */
+    if (count == 256 || memory + sizeof(struct bss_snapshot) + ies->len + 192 > 512 * 1024) {
+      break; /* return the valid BSS entries collected so far */
     }
     struct bss_snapshot *item = kmalloc(sizeof(*item) + ies->len + 192, GFP_ATOMIC);
     if (!item) { result = -ENOMEM; break; }
@@ -162,36 +163,57 @@ static struct cfg80211_bss *find_bss(struct cfg80211_registered_device *rdev, co
   if (!channel || (channel->flags & IEEE80211_CHAN_DISABLED)) return NULL;
   return cfg80211_get_bss(&rdev->wiphy, channel, bssid, ssid, ssid_length, IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
 }
+static bool akm_supported(u32 akm) {
+  switch (akm) {
+  case WLAN_AKM_SUITE_PSK:
+  case WLAN_AKM_SUITE_PSK_SHA256:
+  case WLAN_AKM_SUITE_SAE:
+  case WLAN_AKM_SUITE_OWE:
+  case WLAN_AKM_SUITE_FT_PSK:
+  case WLAN_AKM_SUITE_FT_OVER_SAE:
+    return true;
+  default:
+    return false;
+  }
+}
 static int authenticate(struct cfg80211_registered_device *rdev, const struct nw_control_view *request) {
   uint32_t auth, local = 0;
   if (!rdev->ops->auth) return -EOPNOTSUPP;
-  if (nw_control_get_u32(request, NW_CONTROL_ATTR_AUTH_TYPE, &auth) || auth != NL80211_AUTHTYPE_OPEN_SYSTEM) return -EINVAL;
+  if (nw_control_get_u32(request, NW_CONTROL_ATTR_AUTH_TYPE, &auth) ||
+      (auth != NL80211_AUTHTYPE_OPEN_SYSTEM && auth != NL80211_AUTHTYPE_SAE)) return -EINVAL;
   nw_control_get_u32(request, NW_CONTROL_ATTR_LOCAL_ONLY, &local);
   if (local) return 0; /* cfg80211 no longer tracks local authentication state. */
   struct cfg80211_auth_request auth_request = { .auth_type = auth, .link_id = -1 };
   auth_request.bss = find_bss(rdev, request);
   if (!auth_request.bss) return -ENOENT;
   auth_request.ie = nw_control_get(request, NW_CONTROL_ATTR_IE, &auth_request.ie_len);
+  auth_request.auth_data = nw_control_get(request, NW_CONTROL_ATTR_AUTH_DATA, &auth_request.auth_data_len);
   int result = cfg80211_mlme_auth(rdev, primary, &auth_request);
   cfg80211_put_bss(&rdev->wiphy, auth_request.bss);
   return result;
 }
 static int associate(struct cfg80211_registered_device *rdev, const struct nw_control_view *request) {
   if (!rdev->ops->assoc) return -EOPNOTSUPP;
-  uint32_t pairwise, group, akm, mfp;
+  uint32_t pairwise, group, akm, mfp, wpa_versions = 0;
   if (nw_control_get_u32(request, NW_CONTROL_ATTR_PAIRWISE_CIPHER, &pairwise) ||
       nw_control_get_u32(request, NW_CONTROL_ATTR_GROUP_CIPHER, &group) ||
       nw_control_get_u32(request, NW_CONTROL_ATTR_AKM, &akm) ||
       nw_control_get_u32(request, NW_CONTROL_ATTR_MFP, &mfp) || mfp > 1) return -EINVAL;
   if ((pairwise && !cipher_supported(&rdev->wiphy, pairwise)) ||
       (group && !cipher_supported(&rdev->wiphy, group)) ||
-      (akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256)) return -EOPNOTSUPP;
+      (akm && !akm_supported(akm))) return -EOPNOTSUPP;
+  if (nw_control_get_u32(request, NW_CONTROL_ATTR_WPA_VERSIONS, &wpa_versions) || !wpa_versions) {
+    if (akm == WLAN_AKM_SUITE_SAE || akm == WLAN_AKM_SUITE_FT_OVER_SAE)
+      wpa_versions = NL80211_WPA_VERSION_3;
+    else if (pairwise)
+      wpa_versions = NL80211_WPA_VERSION_2;
+  }
   struct cfg80211_assoc_request assoc_request = { .link_id = -1, .use_mfp = mfp };
   assoc_request.bss = find_bss(rdev, request);
   if (!assoc_request.bss) return -ENOENT;
   assoc_request.ie = nw_control_get(request, NW_CONTROL_ATTR_IE, &assoc_request.ie_len);
   assoc_request.prev_bssid = span(request, NW_CONTROL_ATTR_PREVIOUS_BSSID, ETH_ALEN);
-  assoc_request.crypto.wpa_versions = pairwise ? NL80211_WPA_VERSION_2 : 0;
+  assoc_request.crypto.wpa_versions = wpa_versions;
   assoc_request.crypto.cipher_group = group;
   if (pairwise) { assoc_request.crypto.n_ciphers_pairwise = 1; assoc_request.crypto.ciphers_pairwise[0] = pairwise; }
   if (akm) { assoc_request.crypto.n_akm_suites = 1; assoc_request.crypto.akm_suites[0] = akm; }
@@ -385,11 +407,30 @@ static void closed(void *unused, uint64_t session) {
     dev_close(primary); rtnl_unlock();
   }
 }
+/* A stopped interface completes a scan in flight through net/wireless/core.c
+ * NETDEV_DOWN -> ___cfg80211_scan_done(rdev, false), which parks the completion
+ * message in rdev->scan_msg instead of sending it.  Only the scan worker
+ * flushes that slot (net/wireless/scan.c:1126-1128), and it does so when some
+ * later scan finishes - but a later scan can never start, because the request
+ * path rejects it with -EBUSY while rdev->scan_req or rdev->scan_msg is set.
+ * Dropping the parked message here breaks that deadlock.  It costs no event:
+ * every caller bumps generation before or around the dev_close that parked the
+ * message, so nl80211_send_scan_msg would discard it as stale anyway.  Takes the
+ * wiphy mutex, like the worker's own flush. */
+static void drop_scan_msg(void) {
+  if (!primary) return;
+  struct cfg80211_registered_device *rdev = wiphy_to_rdev(primary->ieee80211_ptr->wiphy);
+  wiphy_lock(&rdev->wiphy);
+  struct sk_buff *message = rdev->scan_msg;
+  if (message) { rdev->scan_msg = NULL; kfree_skb(message); }
+  wiphy_unlock(&rdev->wiphy);
+}
 int nw_cfg80211_begin_attempt(void) {
   if (!owner || !primary) return -ENOTCONN;
   if (!radio_enabled) return -ERFKILL;
   rtnl_lock(); dev_close(primary); generation++; snapshot_free();
   int result = dev_open(primary, NULL); rtnl_unlock();
+  if (!result) drop_scan_msg();
   return result;
 }
 int nw_cfg80211_set_power(int enabled) {
@@ -400,7 +441,9 @@ int nw_cfg80211_set_power(int enabled) {
   generation++; snapshot_free();
   int result = enabled ? dev_open(primary, NULL) : 0;
   if (enabled) radio_enabled = result == 0;
-  rtnl_unlock(); return result;
+  rtnl_unlock();
+  if (enabled && !result) drop_scan_msg();
+  return result;
 }
 static void ready(struct work_struct *work) {
   (void)work;

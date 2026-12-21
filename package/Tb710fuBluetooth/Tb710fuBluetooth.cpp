@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+﻿// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo TB710FU (SM8650Q-AB) Bluetooth: Qualcomm WCN7850 "Hamilton" on QUP wrapper 2 serial engine 6
 // (uart14, 0x00898000), over GENI HSUART with hardware RTS/CTS, plus the QCA patch/NVM loader.
 //
@@ -136,6 +136,7 @@ struct Config {
     char fwDir[160];
     uint8_t bdAddr[6];
     bool bdAddrSet;
+    bool allowLe2mPhy;
 };
 Config gCfg;
 
@@ -272,7 +273,7 @@ uint32_t rxPump()
             total += got;
             (void)tb_bt_h4_parser_feed(&gParser, bytes, got);
         }
-        if (rc == TB_BT_GENI_OVERFLOW) native_tb710fu_bt_stats[1] = -TB_BT_GENI_OVERFLOW;
+        if (rc != TB_BT_GENI_OK) native_tb710fu_bt_stats[1] = -rc;
         if (!got) break;
     }
     return total;
@@ -600,6 +601,47 @@ bool stageFirmware()
         IOFreeData(nvm, nvmSize);
         return failStage(3, -EILSEQ);
     }
+    /* Program the deterministic unicast BD_ADDR directly into NVM Tag 2 (TB_BT_QCA_TAG_BD_ADDR)
+     * before downloading hmtnv20.bin so WCN7850's baseband Page Scan correlator boots with the
+     * real host address instead of the placeholder ad:5a:00:00:00:00. */
+    {
+        uint64_t seed = 0x5442373130425400ull;
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        if (chosen) {
+            OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+            if (id && id->getLength() >= sizeof(seed)) memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+            chosen->release();
+        }
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
+        uint8_t addrBe[6];
+        for (unsigned i = 0; i < 6; ++i) addrBe[i] = (uint8_t)(h >> (8 * i));
+        addrBe[0] = (uint8_t)((addrBe[0] & 0xfeu) | 0x02u);
+        uint8_t addrLe[6];
+        for (unsigned i = 0; i < 6; ++i) addrLe[i] = addrBe[5u - i];
+        const uint32_t tlvLen = (uint32_t)nvm[1] | ((uint32_t)nvm[2] << 8) | ((uint32_t)nvm[3] << 16);
+        const uint32_t end = (4u + tlvLen <= nvmSize) ? (4u + tlvLen) : nvmSize;
+        unsigned allowDeepSleep = 0;
+        PE_parse_boot_argn("tb710fu-bt-sleep", &allowDeepSleep, sizeof(allowDeepSleep));
+        uint32_t off = 4u;
+        while (off + 12u <= end) {
+            const uint16_t tid = (uint16_t)nvm[off] | ((uint16_t)nvm[off + 1u] << 8);
+            const uint16_t tlen = (uint16_t)nvm[off + 2u] | ((uint16_t)nvm[off + 3u] << 8);
+            if (off + 12u + tlen > end) break;
+            if (tid == TB_BT_QCA_TAG_BD_ADDR && tlen == 6u) {
+                memcpy(nvm + off + 12u, addrLe, 6u);
+                btprintf("nvm tag2 bdaddr patched %02x:%02x:%02x:%02x:%02x:%02x\n",
+                         addrBe[0], addrBe[1], addrBe[2], addrBe[3], addrBe[4], addrBe[5]);
+            } else if (!allowDeepSleep && tid == TB_BT_QCA_TAG_HCI && tlen >= 1u) {
+                nvm[off + 12u] = (uint8_t)(nvm[off + 12u] & ~0x80u);
+                btprintf("nvm tag17 ibs disabled (tb710fu-bt-sleep=0)\n");
+            } else if (!allowDeepSleep && tid == TB_BT_QCA_TAG_DEEP_SLEEP && tlen >= 1u) {
+                nvm[off + 12u] = (uint8_t)(nvm[off + 12u] & ~0x01u);
+                btprintf("nvm tag27 deep-sleep disabled (tb710fu-bt-sleep=0)\n");
+            }
+            off += 12u + tlen;
+        }
+    }
     native_tb710fu_bt_stats[17] = (int32_t)nvmInfo.tags;
     btprintf("nvm %s %u bytes tags %u (hci %u, deep-sleep %u, bdaddr %u) baud code %u\n", TB_BT_FW_NVM_NAME,
              (unsigned)nvmSize, (unsigned)nvmInfo.tags, (unsigned)nvmInfo.tag_hci,
@@ -713,7 +755,9 @@ void readConfig()
     gCfg.level = PE_parse_boot_argn("bt", &level, sizeof level) ? level : 0u;
     if (gCfg.level > 4u) gCfg.level = 4u;
     uint32_t value = 0;
+    gCfg.allowLe2mPhy = false;
     if (PE_parse_boot_argn("tb710fu-bt-log", &value, sizeof value)) gCfg.log = value;
+    if (PE_parse_boot_argn("tb710fu-bt-le2m", &value, sizeof value)) gCfg.allowLe2mPhy = (value != 0u);
     if (PE_parse_boot_argn("tb710fu-bt-speed", &value, sizeof value) && value >= 115200u &&
         value <= kMaxBaudPlan)
         gCfg.speed = value;
@@ -867,6 +911,8 @@ IOReturn Tb710fuBluetooth::newUserClient(task_t owningTask, void *securityID, UI
 bool Tb710fuBluetoothClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
 {
     if (type != 0u) return false;
+    if (clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return false;
     return IOUserClient::initWithTask(owningTask, securityID, type);
 }
 
@@ -877,6 +923,7 @@ bool Tb710fuBluetoothClient::start(IOService *provider)
         btprintf("user client refused: the transport is not live (raise bt=)\n");
         return false;
     }
+    setProperty("IOUserClientDefaultLocking", true);
     return true;
 }
 
@@ -944,6 +991,7 @@ IOReturn Tb710fuBluetoothClient::readHci(OSObject *, void *, IOExternalMethodArg
     if (!arguments->structureOutput || !arguments->scalarOutput) return kIOReturnBadArgument;
     uint32_t want = arguments->scalarInputCount ? (uint32_t)arguments->scalarInput[0] : 0u;
     if (want > kHciEventCap) want = kHciEventCap;
+    if (want > arguments->structureOutputSize) want = (uint32_t)arguments->structureOutputSize;
     IOLockLock(gLock);
     const uint32_t got = gReady ? ringPop(static_cast<uint8_t *>(arguments->structureOutput), want) : 0u;
     IOLockUnlock(gLock);
@@ -1027,8 +1075,8 @@ void btWorker(void *, wait_result_t)
         thread_terminate(current_thread());
         return;
     }
-    /* Wait 7s so USB CDC console is streaming and WCN7850 rails are settled before BT runs. */
-    IOSleep(7000);
+    /* Brief settle for WCN7850 rails / CDC console without delaying Bluetooth bring-up by 7 s. */
+    IOSleep(1000);
     if (!bringUp()) {
         btprintf("bring-up stopped at %s\n", native_tb710fu_bt_text);
         if (native_tb710fu_bt_stats[0] > 0) native_tb710fu_bt_stats[0] = -(int32_t)gCfg.level;
@@ -1043,10 +1091,12 @@ void btWorker(void *, wait_result_t)
     }
 
     /* bt=4: expose native macOS /dev/cu.BLTH serial HCI + /arm-io/bluetooth IOService
-     * (matching SM8650 caihong PadBluetooth.cpp:407-431) so macOS bluetoothd & System Settings work. */
+     * (matching SM8650 caihong PadBluetooth.cpp:407-431) so macOS bluetoothd & System Settings work.
+     * gBdAddr is in HCI little-endian order (from Read_BD_ADDR); convert to big-endian for Apple
+     * local-mac-address / /chosen/mac-address-bluetooth0. */
     uint8_t btAddr[6] = {};
-    memcpy(btAddr, gBdAddr, 6);
-    if ((btAddr[0] & 1u) || (btAddr[2] == 0 && btAddr[3] == 0 && btAddr[4] == 0 && btAddr[5] == 0)) {
+    for (unsigned i = 0; i < 6; ++i) btAddr[i] = gBdAddr[5u - i];
+    if ((btAddr[0] & 1u) || (btAddr[0] == 0 && btAddr[1] == 0 && btAddr[2] == 0 && btAddr[3] == 0)) {
         uint64_t seed = 0x5442373130425400ull;
         IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
         if (chosen) {
@@ -1057,19 +1107,43 @@ void btWorker(void *, wait_result_t)
         uint64_t h = 0xcbf29ce484222325ull;
         for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
         for (unsigned i = 0; i < 6; ++i) btAddr[i] = (uint8_t)(h >> (8 * i));
+        /* btAddr is big-endian (Apple local-mac-address order): byte 0 is OUI MSB (unicast + LAA).
+         * tb_bt_qca_write_bdaddr() expects HCI little-endian order (matching Read_BD_ADDR) and swaps
+         * to big-endian on the wire for QCA 0xFC14, so pass reversed bytes here so the controller's
+         * over-the-air BD_ADDR matches local-mac-address and never sets the multicast bit. */
         btAddr[0] = (uint8_t)((btAddr[0] & 0xfeu) | 0x02u);
-        if (tb_bt_qca_write_bdaddr(&kQcaIo, btAddr) == 0 &&
+        uint8_t btAddrLe[6];
+        for (unsigned i = 0; i < 6; ++i) btAddrLe[i] = btAddr[5u - i];
+        if (tb_bt_qca_write_bdaddr(&kQcaIo, btAddrLe) == 0 &&
             tb_bt_qca_read_bdaddr(&kQcaIo, gBdAddr) == 0) {
             btprintf("bd addr programmed %02x:%02x:%02x:%02x:%02x:%02x\n",
-                     gBdAddr[0], gBdAddr[1], gBdAddr[2], gBdAddr[3], gBdAddr[4], gBdAddr[5]);
+                     gBdAddr[5], gBdAddr[4], gBdAddr[3], gBdAddr[2], gBdAddr[1], gBdAddr[0]);
         }
     }
 
+    static uint64_t gBtIdleEvent = 0;
+    auto btIdleWait = [](uint64_t ticket, uint32_t ms) {
+        if (!ms) return;
+        const wait_result_t asserted =
+            assert_wait_timeout((event_t)&gBtIdleEvent, THREAD_UNINT, ms, kMillisecondScale);
+        if (asserted != THREAD_WAITING) return;
+        if (__atomic_load_n(&gBtIdleEvent, __ATOMIC_ACQUIRE) != ticket) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    };
+
     static const struct qbt_transport_ops kTtyOps = {
         nullptr,
-        [](void *) {},
+        [](void *) {
+            __atomic_fetch_add(&gBtIdleEvent, 1ull, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gBtIdleEvent);
+        },
         [](void *, bool on) -> int {
             qbt_transport_power_result(on, 0, gBuildLabel, gGeni.baud);
+            __atomic_fetch_add(&gBtIdleEvent, 1ull, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gBtIdleEvent);
             return 0;
         }
     };
@@ -1117,12 +1191,17 @@ void btWorker(void *, wait_result_t)
 
     bool wasActive = false;
     bool ibsAsleep = false;
-    bool ibsWakeAcked = false;
+    uint32_t ibsWakeTimeouts = 0;
     uint32_t txLogCount = 0;
     uint32_t rxLogCount = 0;
+    uint64_t summaryDueNs = 0;
     uint8_t buf[256];
 
     auto processUartRx = [&](bool deliverToTty) -> bool {
+        if (deliverToTty) {
+            gVscShim.drainRx(deliverShimRx);
+            if (gVscShim.rxSpace() < sizeof(buf)) return false;
+        }
         uint32_t rxLen = 0;
         const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
         if (!rxLen) return false;
@@ -1136,19 +1215,18 @@ void btWorker(void *, wait_result_t)
                     continue;
                 }
                 if (b == kIbsWakeInd) {
+                    ibsAsleep = false;
                     const uint8_t ack = kIbsWakeAck;
-                    (void)tb_bt_geni_write(&gGeni, &ack, 1u);
+                    (void)tb_bt_geni_write_ignore_cts(&gGeni, &ack, 1u);
                     continue;
                 }
                 if (b == kIbsWakeAck) {
                     ibsAsleep = false;
-                    ibsWakeAcked = true;
                     continue;
                 }
             }
-            if (deliverToTty) {
-                filtered[filtLen++] = gVscShim.filterRxByte(gVscShim.rxFramer, b, true);
-            }
+            const uint8_t value = gVscShim.filterRxByte(gVscShim.rxFramer, b, deliverToTty);
+            if (deliverToTty) filtered[filtLen++] = value;
         }
         if (deliverToTty && filtLen) {
             if (rxLogCount < 16u) {
@@ -1160,37 +1238,47 @@ void btWorker(void *, wait_result_t)
                          filtLen > 4 ? filtered[4] : 0u, filtLen > 5 ? filtered[5] : 0u,
                          filtLen > 6 ? filtered[6] : 0u);
             }
-            size_t off = 0;
-            while (off < filtLen) {
-                const size_t took = deliverShimRx(filtered + off, filtLen - off);
-                if (!took) break;
-                off += took;
-            }
+            // A short TTY receive leaves the suffix queued, in wire order.
+            (void)gVscShim.enqueueRx(filtered, filtLen);
+            gVscShim.drainRx(deliverShimRx);
         }
         return true;
     };
 
-    auto ibsEnsureAwake = [&](bool deliverToTty) {
-        if (!ibsAsleep) return;
-        ibsWakeAcked = false;
-        for (unsigned attempt = 0; attempt < 2u && !ibsWakeAcked; ++attempt) {
+    auto ibsEnsureAwake = [&]() -> bool {
+        for (unsigned attempt = 0; attempt < 2u && ibsAsleep; ++attempt) {
             const uint8_t wake = kIbsWakeInd;
-            (void)tb_bt_geni_write(&gGeni, &wake, 1u);
+            (void)tb_bt_geni_write_ignore_cts(&gGeni, &wake, 1u);
             const uint64_t dl = nowNs() + 25000000ull; /* 25 ms */
-            while (nowNs() < dl && !ibsWakeAcked) {
-                if (!processUartRx(deliverToTty)) delayUs(200);
+            while (nowNs() < dl && ibsAsleep) {
+                if (!processUartRx(true)) delayUs(200);
             }
         }
-        ibsAsleep = false;
+        if (!ibsAsleep) return true;
+        if (++ibsWakeTimeouts == 1u || ibsWakeTimeouts % 100u == 0u)
+            btprintf("IBS wake ACK timeout (%u), HCI frame remains queued\n", ibsWakeTimeouts);
+        return false;
     };
 
+    // TTY events wake us, but GENI RX has no interrupt. Bound quiet-link
+    // input latency while keeping the closed port on its low-power tier.
+    uint32_t idleTicks = 0;
     for (;;) {
+        // Sample before inspecting queues. A kick during the poll must also
+        // invalidate the wait, including a close/reopen or a new TX command.
+        const uint64_t ticket = __atomic_load_n(&gBtIdleEvent, __ATOMIC_ACQUIRE);
         bool busy = false;
         const bool active = qbt_transport_active();
         if (active != wasActive) {
+            /* Close out the session that is ending before the shim state is cleared, so a boot log
+             * always records what the host asked the radio for and what came back. Without this a
+             * reconnect that never happened looks exactly like a reconnect that was never attempted. */
+            if (!active) gVscShim.printSummary();
             gVscShim.reset();
+            gVscShim.allowLe2mPhy = gCfg.allowLe2mPhy;
             txLogCount = 0;
             rxLogCount = 0;
+            idleTicks = 0;
             btprintf("h4 bridge active=%u ibs_asleep=%u\n", (unsigned)active, (unsigned)ibsAsleep);
             wasActive = active;
         }
@@ -1205,9 +1293,14 @@ void btWorker(void *, wait_result_t)
                     continue;
                 }
                 if (action == 1) {
-                    ibsEnsureAwake(true);
+                    if (!ibsEnsureAwake()) break;
                     const int wrc = tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
-                    if (txLogCount < 16u) {
+                    if (!gVscShim.txStreamChunk && gVscShim.txBuf[0] == 0x01 && gVscShim.txHave >= 4) {
+                        const uint16_t op = uint16_t(gVscShim.txBuf[1]) | (uint16_t(gVscShim.txBuf[2]) << 8);
+                        if (Tb710fuBtVscShim::isConnectionCommand(op))
+                            btprintf("hci connect opcode=0x%04x uart_result=%d\n", op, wrc);
+                    }
+                    if (txLogCount < 48u) {
                         ++txLogCount;
                         const uint16_t op = gVscShim.txHave >= 3 ? (uint16_t)(gVscShim.txBuf[1] | ((uint16_t)gVscShim.txBuf[2] << 8)) : 0u;
                         btprintf("h4 tx #%u type=0x%02x op=0x%04x len=%u wrc=%d\n",
@@ -1223,8 +1316,20 @@ void btWorker(void *, wait_result_t)
             if (processUartRx(true)) busy = true;
             gVscShim.drainRx(deliverShimRx);
         }
-        if (!busy) {
-            IOSleep(1);
+        if (busy) {
+            idleTicks = 0;
+        } else {
+            if (idleTicks < 400u) ++idleTicks;
+            /* bluetoothd keeps /dev/cu.BLTH open for the whole uptime, so the end-of-session summary
+             * never fires on its own. Repeat it on a slow timer instead: the first line after boot is
+             * the one that says whether a reconnect was attempted at all. */
+            if (active && nowNs() >= summaryDueNs) {
+                summaryDueNs = nowNs() + 60000000000ull; /* 60 s */
+                gVscShim.printSummary();
+            }
+            const uint32_t sleepMs = !active ? 100u : idleTicks < 40u ? 1u :
+                                      idleTicks < 400u ? 4u : 16u;
+            btIdleWait(ticket, sleepMs);
         }
     }
 }

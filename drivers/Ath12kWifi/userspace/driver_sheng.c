@@ -17,7 +17,7 @@ struct sheng_driver {
   uint64_t generation;
   unsigned references;
   unsigned join_frequency;
-  int closing, failed, drain_scheduled;
+  int closing, failed, drain_scheduled, initial_autoselect;
 };
 static void sheng_drain(void *context, void *unused);
 static void sheng_read(int fd, void *context, void *unused);
@@ -184,18 +184,28 @@ static int sheng_authenticate(void *priv, struct wpa_driver_auth_params *paramet
   /* Fast association can reuse fresh BSS results without calling scan2. */
   driver->join_frequency = 0;
   u8 bytes[8192]; struct nw_control_builder b; struct nw_control_view reply;
-  /* This profile advertises open authentication plus WPA2-PSK, not WEP/SAE. */
-  if (!parameters->bssid || parameters->auth_alg != WPA_AUTH_ALG_OPEN ||
-      parameters->ssid_len > SSID_MAX_LEN || parameters->auth_data_len ||
+  u32 auth_type = 0;
+  if (!parameters->bssid || parameters->ssid_len > SSID_MAX_LEN ||
       parameters->wep_key_len[0] || parameters->wep_key_len[1] ||
       parameters->wep_key_len[2] || parameters->wep_key_len[3]) return -1;
+  if (parameters->auth_alg == WPA_AUTH_ALG_OPEN) {
+    if (parameters->auth_data_len) return -1;
+    auth_type = 0; /* NL80211_AUTHTYPE_OPEN_SYSTEM */
+  } else if (parameters->auth_alg == WPA_AUTH_ALG_SAE) {
+    auth_type = 4; /* NL80211_AUTHTYPE_SAE */
+  } else {
+    return -1;
+  }
   if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_AUTHENTICATE)) return -1;
   if (nw_control_put(&b, NW_CONTROL_ATTR_BSSID, parameters->bssid, ETH_ALEN) ||
       nw_control_put(&b, NW_CONTROL_ATTR_SSID, parameters->ssid, parameters->ssid_len) ||
       nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, parameters->freq) ||
-      nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTH_TYPE, 0) ||
+      nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTH_TYPE, auth_type) ||
       nw_control_put_u32(&b, NW_CONTROL_ATTR_LOCAL_ONLY, parameters->local_state_change) ||
-      nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->ie, parameters->ie_len)) return sheng_invalid(&b);
+      nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->ie, parameters->ie_len) ||
+      (parameters->auth_data && parameters->auth_data_len &&
+       nw_control_put(&b, NW_CONTROL_ATTR_AUTH_DATA, parameters->auth_data, parameters->auth_data_len)))
+    return sheng_invalid(&b);
   int result = sheng_rpc(driver, &b, &reply);
   if (!result) {
     os_memcpy(driver->ssid, parameters->ssid, parameters->ssid_len);
@@ -209,9 +219,15 @@ static int sheng_associate(void *priv, struct wpa_driver_associate_params *param
   u8 bytes[8192]; struct nw_control_builder b; struct nw_control_view reply;
   if (!parameters->bssid || parameters->mode != IEEE80211_MODE_INFRA ||
       parameters->ssid_len > SSID_MAX_LEN) return -1;
-  u32 pairwise = parameters->pairwise_suite == WPA_CIPHER_NONE ? 0 : wpa_cipher_to_suite(WPA_PROTO_RSN, parameters->pairwise_suite);
-  u32 group = parameters->group_suite == WPA_CIPHER_NONE ? 0 : wpa_cipher_to_suite(WPA_PROTO_RSN, parameters->group_suite);
+  int proto = (parameters->wpa_proto == WPA_PROTO_WPA) ? WPA_PROTO_WPA : WPA_PROTO_RSN;
+  u32 pairwise = parameters->pairwise_suite == WPA_CIPHER_NONE ? 0 : wpa_cipher_to_suite(proto, parameters->pairwise_suite);
+  u32 group = parameters->group_suite == WPA_CIPHER_NONE ? 0 : wpa_cipher_to_suite(proto, parameters->group_suite);
   u32 akm = wpa_akm_to_suite(parameters->key_mgmt_suite);
+  u32 wpa_versions = 0;
+  if (parameters->wpa_proto & WPA_PROTO_WPA) wpa_versions |= 1u; /* NL80211_WPA_VERSION_1 */
+  if (parameters->wpa_proto & WPA_PROTO_RSN) wpa_versions |= 2u; /* NL80211_WPA_VERSION_2 */
+  if (parameters->key_mgmt_suite == WPA_KEY_MGMT_SAE ||
+      parameters->key_mgmt_suite == WPA_KEY_MGMT_FT_SAE) wpa_versions |= 4u; /* NL80211_WPA_VERSION_3 */
   if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_ASSOCIATE)) return -1;
   if (nw_control_put(&b, NW_CONTROL_ATTR_BSSID, parameters->bssid, ETH_ALEN) ||
       nw_control_put(&b, NW_CONTROL_ATTR_SSID, parameters->ssid, parameters->ssid_len) ||
@@ -220,6 +236,7 @@ static int sheng_associate(void *priv, struct wpa_driver_associate_params *param
       nw_control_put_u32(&b, NW_CONTROL_ATTR_PAIRWISE_CIPHER, pairwise) ||
       nw_control_put_u32(&b, NW_CONTROL_ATTR_GROUP_CIPHER, group) ||
       nw_control_put_u32(&b, NW_CONTROL_ATTR_AKM, akm) ||
+      nw_control_put_u32(&b, NW_CONTROL_ATTR_WPA_VERSIONS, wpa_versions) ||
       nw_control_put_u32(&b, NW_CONTROL_ATTR_MFP, parameters->mgmt_frame_protection == MGMT_FRAME_PROTECTION_REQUIRED) ||
       (parameters->prev_bssid && nw_control_put(&b, NW_CONTROL_ATTR_PREVIOUS_BSSID, parameters->prev_bssid, ETH_ALEN)))
     return sheng_invalid(&b);
@@ -243,6 +260,12 @@ static int sheng_set_key(void *priv, struct wpa_driver_set_key_params *parameter
       (parameters->key_flag & (KEY_FLAG_PMK | KEY_FLAG_MODIFY | KEY_FLAG_NEXT))) return -1;
   switch (parameters->alg) {
   case WPA_ALG_NONE: flags |= NW_CONTROL_KEY_DELETE; break;
+  case WPA_ALG_TKIP:
+    if (!(parameters->key_flag & KEY_FLAG_GROUP) || parameters->key_len != 32 ||
+        (parameters->key_flag & KEY_FLAG_PAIRWISE) ||
+        (parameters->addr && !is_broadcast_ether_addr(parameters->addr))) return -1;
+    cipher = RSN_CIPHER_SUITE_TKIP;
+    break;
   case WPA_ALG_CCMP: cipher = RSN_CIPHER_SUITE_CCMP; break;
   case WPA_ALG_GCMP: cipher = RSN_CIPHER_SUITE_GCMP; break;
   case WPA_ALG_GCMP_256: cipher = RSN_CIPHER_SUITE_GCMP_256; break;
@@ -343,7 +366,10 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
     if (view->header.generation < driver->generation) return;
     driver->generation = view->header.generation;
     nw_control_client_generation(driver->client, driver->generation);
-    if (operation != NW_CONTROL_SCAN_REQUEST) driver->join_frequency = 0;
+    if (operation != NW_CONTROL_SCAN_REQUEST) {
+      driver->join_frequency = 0;
+      driver->initial_autoselect = 0;
+    }
     if (operation == NW_CONTROL_JOIN_REQUEST) {
       u32 frequency = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
       if (frequency >= 2412 && frequency <= 7125) driver->join_frequency = frequency;
@@ -437,11 +463,20 @@ static void sheng_drain(void *context, void *unused)
       eloop_unregister_read_sock(nw_control_client_fd(driver->client));
       eloop_terminate(); break;
     }
-    if (!result) break;
+    if (!result) {
+      /* Start only after wpa_supplicant has initialized the interface and
+       * queued power or connection events have had first chance to act. */
+      if (driver->initial_autoselect) {
+        driver->initial_autoselect = 0;
+        nw_supplicant_autoselect(driver->context);
+      }
+      break;
+    }
     sheng_event(driver, &view);
     nw_control_packet_free(packet);
   }
-  if (!driver->closing && !driver->failed && nw_control_client_has_events(driver->client)) sheng_schedule(driver);
+  if (!driver->closing && !driver->failed &&
+      (driver->initial_autoselect || nw_control_client_has_events(driver->client))) sheng_schedule(driver);
   sheng_release(driver);
 }
 static void sheng_read(int fd, void *context, void *unused)
@@ -477,15 +512,20 @@ static void *sheng_init(void *context, const char *ifname)
   os_memcpy(driver->address, address, ETH_ALEN);
   driver->generation = reply.header.generation;
   nw_control_client_generation(driver->client, driver->generation);
-  driver->capability.flags = WPA_DRIVER_FLAGS_SME | WPA_DRIVER_FLAGS_CONTROL_PORT;
+  driver->capability.flags = WPA_DRIVER_FLAGS_SME | WPA_DRIVER_FLAGS_CONTROL_PORT | WPA_DRIVER_FLAGS_SAE;
   driver->capability.flags2 = WPA_DRIVER_FLAGS2_CONTROL_PORT_RX | WPA_DRIVER_FLAGS2_CONTROL_PORT_TX_STATUS;
-  driver->capability.key_mgmt = WPA_DRIVER_CAPA_KEY_MGMT_WPA2_PSK | WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256;
+  driver->capability.key_mgmt = WPA_DRIVER_CAPA_KEY_MGMT_WPA_PSK |
+                                WPA_DRIVER_CAPA_KEY_MGMT_WPA2_PSK |
+                                WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256 |
+                                WPA_DRIVER_CAPA_KEY_MGMT_SAE |
+                                WPA_DRIVER_CAPA_KEY_MGMT_OWE;
   driver->capability.auth = WPA_DRIVER_AUTH_OPEN;
   size_t cipher_length;
   const u8 *ciphers = nw_control_get(&reply, NW_CONTROL_ATTR_CIPHERS, &cipher_length);
   if (!ciphers || cipher_length % 4) goto fail;
   for (size_t i = 0; i < cipher_length; i += 4) {
     switch (WPA_GET_LE32(ciphers + i)) {
+    case RSN_CIPHER_SUITE_TKIP: driver->capability.enc |= WPA_DRIVER_CAPA_ENC_TKIP; break;
     case RSN_CIPHER_SUITE_CCMP: driver->capability.enc |= WPA_DRIVER_CAPA_ENC_CCMP; break;
     case RSN_CIPHER_SUITE_GCMP: driver->capability.enc |= WPA_DRIVER_CAPA_ENC_GCMP; break;
     case RSN_CIPHER_SUITE_GCMP_256: driver->capability.enc |= WPA_DRIVER_CAPA_ENC_GCMP_256; break;
@@ -497,6 +537,13 @@ static void *sheng_init(void *context, const char *ifname)
   driver->capability.max_scan_ssids = sheng_value(&reply, NW_CONTROL_ATTR_MAX_SCAN_SSIDS, 1);
   if (driver->capability.max_scan_ssids < 1 || driver->capability.max_scan_ssids > WPAS_MAX_SCAN_SSIDS) goto fail;
   if (eloop_register_read_sock(nw_control_client_fd(driver->client), sheng_read, driver, NULL)) goto fail;
+  {
+    u32 operstate = sheng_value(&reply, NW_CONTROL_ATTR_OPERSTATE, 0);
+    driver->initial_autoselect = operstate == 1;
+    wpa_printf(MSG_WARNING, "sheng-wifi: init operstate=%u initial_autoselect=%d",
+               operstate, driver->initial_autoselect);
+  }
+  if (driver->initial_autoselect) sheng_schedule(driver);
   return driver;
 fail:
   eloop_cancel_timeout(sheng_drain, driver, NULL);

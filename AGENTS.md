@@ -2,6 +2,8 @@
 
 Read `STATUS.md` first (hard limit <= 80 lines). Historical context lives read-only in `archive/codex-dirty-cb03cb2` (`cb03cb2`).
 
+For macOS kernel builds, signed B-slot updates, EDL flashing or post-boot verification, read [the TB710FU build and flash skill](docs/skills/tb710fu-build-flash/SKILL.md). Follow only the stages the user requested.
+
 ## 1. Four-Tier Authority Hierarchy (Read-Only References)
 
 1. **UniXNU Upstream & Docs (Highest Authority)**: `UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a`, `UniXNU/XnuPrelink`, `UniXNU/DarwinBoot`, `UniXNU/ShengUfs`, `UniXNU/NativeMetal`. Never reinvent or hard-patch what UniXNU provides via native hooks or boot-args.

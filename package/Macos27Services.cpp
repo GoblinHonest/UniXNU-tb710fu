@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // TB710FU macOS 27 OS services bootstrap: AppleKeyStoreState (aks=1 aks-sls=3)
 // plus IOCryptoAcceleratorFamily/IOAESAccelerator ABI probe for pl18 SoftwareAES.
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IONVRAM.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
+#include <IOKit/nvram/IONVRAMController.h>
+#include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
+#include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 
 extern kmod_info_t g_kernel_kmod_info;
@@ -13,8 +19,21 @@ extern "C" void tb710fu_aks_meta_init(void) __asm__("__GLOBAL__sub_I_NativeKeySt
 extern "C" void tb710fu_aes_meta_init(void) __asm__("__GLOBAL__sub_I_NativeAES.cpp");
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp") __attribute__((weak_import));
 extern "C" void tb710fu_battery_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_otg_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuOtg.cpp") __attribute__((weak_import));
+extern "C" void tb710fu_otg_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_sensors_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_camera_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_adsp_probe(void) __attribute__((weak_import));
+extern "C" int tb710fu_iris_validate_boot_firmware(void) __attribute__((weak_import));
+extern "C" void tb710fu_iris_query_pas(void);
+extern "C" void tb710fu_iris_check_hfi_bootstrap(void);
+extern "C" int tb710fu_iris_prepare_rails(void);
+extern "C" int tb710fu_iris_exercise_clocks(void);
+extern "C" void tb710fu_iris33_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp") __attribute__((weak_import));
+extern "C" void tb710fu_audio_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_watchdog_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_ethernet_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_wifi_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_bluetooth_probe(void) __attribute__((weak_import));
@@ -32,9 +51,198 @@ extern "C" volatile uint32_t native_aes_kat_status;
 extern "C" volatile uint32_t native_aes_registered;
 extern "C" volatile uint32_t native_aes_interface_status;
 
+class Tb710fuRamNVRAMController : public IONVRAMController
+{
+    OSDeclareDefaultStructors(Tb710fuRamNVRAMController);
+
+    uint8_t *fBuf = nullptr;
+    size_t fSize = 0;
+
+public:
+    bool initWithBuffer(const void *initialData, size_t initialLen, size_t bankSize)
+    {
+        if (!IONVRAMController::init() || bankSize == 0) {
+            return false;
+        }
+        fBuf = static_cast<uint8_t *>(IOMallocData(bankSize));
+        if (!fBuf) {
+            return false;
+        }
+        memset(fBuf, 0, bankSize);
+        if (initialData && initialLen) {
+            const size_t n = initialLen < bankSize ? initialLen : bankSize;
+            memcpy(fBuf, initialData, n);
+        }
+        fSize = bankSize;
+        return true;
+    }
+
+    void free() override
+    {
+        if (fBuf) {
+            IOFreeData(fBuf, fSize);
+            fBuf = nullptr;
+            fSize = 0;
+        }
+        IONVRAMController::free();
+    }
+
+    IOReturn select(uint32_t bank) override
+    {
+        return bank == 0 ? kIOReturnSuccess : kIOReturnBadArgument;
+    }
+
+    IOReturn eraseBank() override
+    {
+        if (!fBuf) {
+            return kIOReturnNotReady;
+        }
+        memset(fBuf, 0, fSize);
+        return kIOReturnSuccess;
+    }
+
+    void sync() override {}
+
+    IOReturn read(IOByteCount offset, UInt8 *buffer, IOByteCount length) override
+    {
+        if (!fBuf || !buffer || offset > fSize || length > fSize - offset) {
+            return kIOReturnBadArgument;
+        }
+        memcpy(buffer, fBuf + offset, length);
+        return kIOReturnSuccess;
+    }
+
+    IOReturn write(IOByteCount offset, UInt8 *buffer, IOByteCount length) override
+    {
+        if (!fBuf || !buffer || offset > fSize || length > fSize - offset) {
+            return kIOReturnBadArgument;
+        }
+        memcpy(fBuf + offset, buffer, length);
+        return kIOReturnSuccess;
+    }
+};
+
+OSDefineMetaClassAndStructors(Tb710fuRamNVRAMController, IONVRAMController);
+
 namespace {
 uint32_t gServicesStarted = 0;
 const OSMetaClass *gAesParent = nullptr;
+
+void installRamNvram(IOService *resources)
+{
+    IORegistryEntry *dtRoot = IORegistryEntry::fromPath("/", gIODTPlane);
+    IORegistryEntry *dtOptions = IORegistryEntry::fromPath("/options", gIODTPlane);
+    OSDictionary *nvramMatch = IOService::serviceMatching("IODTNVRAM");
+    IOService *nvramSvc = nvramMatch ? IOService::waitForMatchingService(nvramMatch, 1000000000ULL) : nullptr;
+    if (nvramMatch) {
+        nvramMatch->release();
+    }
+    IODTNVRAM *nvram = OSDynamicCast(IODTNVRAM, nvramSvc);
+
+    /* ArmDTPlatform leaves excludeList() empty ("()"), so IODTPlatformExpert::processTopLevel()
+     * wraps /options in a plain IOPlatformDevice nub and evicts IODTNVRAM from gIODTPlane.
+     * Userspace (nvram, Installer Progress / IASUtilities, airportd) opens IODeviceTree:/options
+     * and gets kIOReturnUnsupported (0xE00002C7). Restore the real IODTNVRAM to /options here
+     * before launchd starts. */
+    if (dtRoot && nvram) {
+        bool replaced = false;
+        if (dtOptions && dtOptions != nvram) {
+            dtOptions->detachFromParent(dtRoot, gIODTPlane);
+            replaced = true;
+        }
+        if (!nvram->inPlane(gIODTPlane)) {
+            nvram->attachToParent(dtRoot, gIODTPlane);
+            nvram->setName("options", gIODTPlane);
+        }
+        printf("TB710FU Services: IODeviceTree:/options restored to IODTNVRAM (%p, replaced=%d)\n",
+               nvram, replaced ? 1 : 0);
+    } else {
+        printf("TB710FU Services: IODTNVRAM restore skipped (dtRoot=%p nvram=%p)\n", dtRoot, nvram);
+    }
+
+    if (nvram && resources) {
+        size_t bankSize = 8192;
+        const void *proxyBytes = nullptr;
+        size_t proxyLen = 0;
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        if (chosen) {
+            if (OSData *sz = OSDynamicCast(OSData, chosen->getProperty("nvram-bank-size"))) {
+                if (sz->getLength() == sizeof(uint32_t)) {
+                    uint32_t v = 0;
+                    memcpy(&v, sz->getBytesNoCopy(), sizeof(v));
+                    if (v >= 4096 && v <= 1048576) {
+                        bankSize = v;
+                    }
+                }
+            }
+            if (OSData *px = OSDynamicCast(OSData, chosen->getProperty("nvram-proxy-data"))) {
+                proxyBytes = px->getBytesNoCopy();
+                proxyLen = px->getLength();
+            }
+        }
+        Tb710fuRamNVRAMController *ctrl = new Tb710fuRamNVRAMController;
+        if (ctrl && ctrl->initWithBuffer(proxyBytes, proxyLen, bankSize)) {
+            ctrl->setName("Tb710fuRamNVRAMController");
+            if (ctrl->attach(resources) && ctrl->start(resources)) {
+                ctrl->registerService();
+                printf("TB710FU Services: RAM NVRAM controller registered (%zu bytes, proxy=%zu)\n",
+                       bankSize, proxyLen);
+            } else {
+                printf("TB710FU Services: RAM NVRAM controller attach/start failed\n");
+            }
+        }
+        if (ctrl) {
+            ctrl->release();
+        }
+        if (chosen) {
+            chosen->release();
+        }
+    }
+
+    if (nvramSvc) {
+        nvramSvc->release();
+    }
+    if (dtOptions) {
+        dtOptions->release();
+    }
+    if (dtRoot) {
+        dtRoot->release();
+    }
+}
+
+int boardHaltRestart(unsigned int type)
+{
+    if (type != kPEHaltCPU && type != kPERestartCPU) {
+        return -1;
+    }
+
+    const bool shuttingDown = type == kPEHaltCPU;
+    printf("TB710FU Platform: PSCI %s\n", shuttingDown ? "SYSTEM_OFF" : "SYSTEM_RESET");
+    register uint64_t x0 __asm__("x0") = shuttingDown ? 0x84000008u : 0x84000009u;
+    register uint64_t x1 __asm__("x1") = 0;
+    register uint64_t x2 __asm__("x2") = 0;
+    register uint64_t x3 __asm__("x3") = 0;
+    __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+        : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+            "x15", "x16", "x17", "memory");
+    printf("TB710FU Platform: PSCI returned %d\n", static_cast<int32_t>(x0));
+    return static_cast<int32_t>(x0);
+}
+
+void installBoardHaltRestart()
+{
+    DTEntry node = nullptr;
+    const void *method = nullptr;
+    unsigned size = 0;
+    if (PE_halt_restart || SecureDTLookupEntry(nullptr, "/psci", &node) != kSuccess || !node ||
+        SecureDTGetProperty(node, "method", &method, &size) != kSuccess ||
+        !method || size != sizeof("smc") || memcmp(method, "smc", sizeof("smc")) != 0) {
+        return;
+    }
+
+    PE_halt_restart = boardHaltRestart;
+    printf("TB710FU Platform: orderly PSCI halt/restart registered\n");
+}
 }
 
 extern "C" const OSMetaClass *native_tb710fu_aes_parent(void)
@@ -49,6 +257,14 @@ extern "C" void native_tb710fu_services_start(void)
 {
     if (__atomic_exchange_n(&gServicesStarted, 1u, __ATOMIC_ACQ_REL)) {
         return;
+    }
+
+    installBoardHaltRestart();
+
+    /* SM8650 4-domain CPU EPSS + L3 DVFS: lift A720-high / X4 out of the 480/499 MHz
+     * boot floor as early as possible (idempotent if already started in tb710fu_cdc_start). */
+    if (tb710fu_cpufreq_start) {
+        tb710fu_cpufreq_start();
     }
 
     /* Load IOCryptoAcceleratorFamily first so IOAESAccelerator metaclass is live. */
@@ -78,6 +294,15 @@ extern "C" void native_tb710fu_services_start(void)
     if (tb710fu_battery_meta_init) {
         tb710fu_battery_meta_init();
     }
+    if (tb710fu_otg_meta_init) {
+        tb710fu_otg_meta_init();
+    }
+    /* Tb710fuAudioService's metaclass constructor is deferred by the archive
+     * recipe, so the AudioDevice user client can only be registered here, ahead
+     * of postModLoad: a class whose metaclass is missing cannot be matched. */
+    if (tb710fu_audio_meta_init) {
+        tb710fu_audio_meta_init();
+    }
     OSReturn status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess) {
         printf("TB710FU Services: postModLoad failed %x\n", status);
@@ -94,9 +319,27 @@ extern "C" void native_tb710fu_services_start(void)
         return;
     }
 
+    installRamNvram(resources);
+
     if (IOService *aks = native_keyevents_allocate()) {
         const char *step = !aks->init() ? "init" : !aks->attach(resources) ? "attach" :
                            !aks->start(resources) ? "start" : nullptr;
+        /* The sandbox names no AppleKeyStore user client class, so every task that opens one is
+         * refused by MACF with kIOReturnNotPermitted before this service ever sees it. Without it
+         * no process can reach AKS, contextstored cannot build the keychain, and airportd and
+         * bluetoothd have nowhere to keep a remembered network or a pairing - which is why both
+         * still need a manual connect after every boot. NativeSandboxGrantProcess stands in for
+         * the sandbox's verdict on the names listed here; the kernel grants it per service, and
+         * Tb710fuWifiNet.cpp already uses the same property for the interface it publishes.
+         * The names are what proc_selfname() reports, so long ones are their first 16 characters. */
+        if (step == nullptr) {
+            aks->setProperty("NativeSandboxGrantProcess",
+                             "contextstored,ContextStoreAgen,linkd,securityd,trustd,airportd,"
+                             "bluetoothd,wifip2pd,audiomxd,pboard,LockScreen,gamecontrollerd,"
+                             "appstored,storeaccountd,storedownloadd,akd,accountsd,amsaccountsd,"
+                             "amsengagementd,commerce,nsurlsessiond,App Store,cloudd,fairplayd,"
+                             "installd,secd");
+        }
         printf("TB710FU Services: AppleKeyStore %s\n", step ? step : "started");
     } else {
         printf("TB710FU Services: AppleKeyStore alloc failed\n");
@@ -112,12 +355,6 @@ extern "C" void native_tb710fu_services_start(void)
         } else {
             printf("TB710FU Services: SoftwareAES alloc failed\n");
         }
-    }
-
-    /* SM8650 4-domain CPU EPSS + L3 DVFS: lifts A720-high (cpu1/cpu2) out of the
-     * 499 MHz boot floor and scales dynamically with load and GPU frame activity. */
-    if (tb710fu_cpufreq_start) {
-        tb710fu_cpufreq_start();
     }
 
     /* Ethernet (en0): macOS IOTimeSyncFamily derives the TimeSync clock ID from an
@@ -154,6 +391,27 @@ extern "C" void native_tb710fu_services_start(void)
         tb710fu_a750_prepare_firmware();
     }
 
+    unsigned video = 0;
+    const bool videoRequested = PE_parse_boot_argn("vpu", &video, sizeof(video));
+    if (videoRequested && video == 3) {
+        tb710fu_iris_query_pas();
+        tb710fu_iris_check_hfi_bootstrap();
+    }
+
+    /* Optional VPU firmware was staged separately. Validate its MDT layout
+     * while the boot addon is still accessible. */
+    if (tb710fu_iris_validate_boot_firmware) {
+        const int firmware = tb710fu_iris_validate_boot_firmware();
+        if (videoRequested && (video == 1 || video == 2)) {
+            const int result = firmware ? firmware : tb710fu_iris_prepare_rails();
+            printf("TB710FU Iris: rail bring-up result=%d\n", result);
+            if (!result && video == 2) {
+                const int clocks = tb710fu_iris_exercise_clocks();
+                if (clocks) printf("TB710FU Iris: VideoCC cycle failed, rc=%d\n", clocks);
+            }
+        }
+    }
+
     /* ADSP: reads adsp=1/2 boot-arg, pre-inflates adsp.mbn/adsp_dtb.mbn from the
      * NGPUADD2 RAM addon before launchd exec releases it, and starts GLINK. Runs
      * ahead of the battery so the PMIC GLINK channel can register before open. */
@@ -161,10 +419,44 @@ extern "C" void native_tb710fu_services_start(void)
         tb710fu_adsp_probe();
     }
 
+    /* Audio loads the AW88461 profiles before the boot addon is released.
+     * Streaming starts on a separate thread after the CDC SMMU takeover. */
+    if (tb710fu_audio_start) {
+        tb710fu_audio_start();
+    }
+
+    /* SM8650 IRIS33 hardware video decoder/encoder + VideoToolbox paravirtualization. */
+    if (tb710fu_iris33_start) {
+        tb710fu_iris33_start();
+    }
+
     /* Battery: reads battery=1 boot-arg and registers Tb710fuBattery (IOPMPowerSource)
      * over the ADSP PMIC GLINK transport for lock-screen / menu-bar charge state. */
     if (tb710fu_battery_start) {
         tb710fu_battery_start();
+    }
+
+    /* Sensors / ALS (tb710fu-als=1): pre-inflates sensors.pack from NGPUADD2 BEFORE
+     * native_gpu_addon_release() and registers FastRPC + IPCRTR GLINK channels ahead
+     * of ADSP boot so STK6B9X ambient light feeds smooth auto-brightness. */
+    if (tb710fu_sensors_start) {
+        tb710fu_sensors_start();
+    }
+
+    if (tb710fu_otg_start) {
+        tb710fu_otg_start();
+    }
+
+    /* Camera / Virtual UVC (tb710fu-cam=1): Rear OV13B10 + Front GC13A2 via SM8650
+     * CamSS + pure-kernel Virtual UVC 1.1 matched natively by UVCAssistant. */
+    if (tb710fu_camera_start) {
+        tb710fu_camera_start();
+    }
+
+    /* Publish IOWatchdog nub so /usr/libexec/watchdogd connects cleanly
+     * instead of trapping on brk #1. Disable with tb710fu-watchdog=0. */
+    if (tb710fu_watchdog_start) {
+        tb710fu_watchdog_start();
     }
 
     /* Display bring-up used to run here unconditionally, about 1.5 s before the

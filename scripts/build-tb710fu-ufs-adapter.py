@@ -14,22 +14,15 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = '99d8bcd3e43dd24fc3c8437c67b5d4cc71ab94d0'
+PIN = '8f7ea0f20edef952a62233275c2e1ac659f281e2'
 PATCHES = (
-    ROOT / 'patches/ufs/0001-sm8650-compatible.patch',
-    ROOT / 'patches/ufs/0002-transactional-handoff.patch',
-    # Quiescent spin on mach_absolute_time (masked-interrupt bring-up cannot use timer-backed delays).
-    ROOT / 'patches/ufs/0007-quiescent-counter-spin.patch',
-    # Runtime GPT root partition selection via tb710fu-root-partition boot argument.
-    ROOT / 'patches/ufs/0008-runtime-root-partition.patch',
-    # Event-driven root media publication via IOService::waitForMatchingService.
-    ROOT / 'patches/ufs/0010-event-driven-root-publication.patch',
-    # Bounded root settle delay (default 1000 ms, overridable via native-ufs-root-delay).
-    ROOT / 'patches/ufs/0011-root-settle-and-stage.patch',
-    # DPU hardware scanout: page-granular stage-1 tables for the display's bank, driven by this
-    # board's own tb710fu-dpu-scanout argument. Ported from the same SoC's caihong implementation,
-    # with the splash reservation taken from this board's ADT rather than the other one's geometry.
-    ROOT / 'patches/ufs/0012-tb710fu-dpu-scanout.patch',
+    # Unified TB710FU SM8650 UFS 4.0 adapter on upstream ShengUfs@8f7ea0f2:
+    # 32-slot IRQ-driven completion, zero-copy DMA, 16-slot bounce pool, adaptive spin,
+    # 4 MiB APFS transfer limits, 10s/15s SCSI timeouts, and tb710fu-root-partition.
+    ROOT / 'patches/ufs/0013-tb710fu-sm8650-ufs4-irq-zerocopy.patch',
+    ROOT / 'patches/ufs/0014-tb710fu-split-root-data-partition.patch',
+    ROOT / 'patches/ufs/0015-tb710fu-atomic-slot-count.patch',
+    ROOT / 'patches/ufs/0016-tb710fu-stream-prdt.patch',
 )
 
 
@@ -40,12 +33,25 @@ def sha(path):
 def stage_source(upstream_source, stage, patches=PATCHES):
     # Export the pinned commit, so host checks and kernel compilation cannot
     # accidentally include local cache edits, untracked files or CRLF checkout differences.
-    archive = subprocess.check_output(['git', '-C', str(upstream_source), 'archive', PIN])
+    stage = Path(stage).resolve()
+    if stage.exists() and any(stage.iterdir()):
+        raise ValueError(f'UFS staging directory is not empty: {stage}')
+    # git apply in a subdirectory silently skips paths outside the repository
+    # prefix, even with --check or --no-index. TMPDIR can be inside a checkout.
+    # Isolate the exported tree and discard repository overrides inherited
+    # from hooks before selecting the source or applying board patches.
+    local_vars = subprocess.check_output(['git', 'rev-parse', '--local-env-vars'], text=True).split()
+    env = {key: value for key, value in os.environ.items() if key not in local_vars}
+    env['GIT_NO_REPLACE_OBJECTS'] = '1'
+    git = ['git', '-c', 'core.autocrlf=false', '-c', 'core.eol=lf']
+    archive = subprocess.check_output([*git, '-C', str(upstream_source), 'archive', PIN], env=env)
     with tarfile.open(fileobj=io.BytesIO(archive)) as source_archive:
         source_archive.extractall(stage, filter='data')
+    env['GIT_CEILING_DIRECTORIES'] = str(stage.parent)
     for patch in patches:
-        subprocess.run(['git', 'apply', '--check', str(patch)], cwd=stage, check=True)
-        subprocess.run(['git', 'apply', str(patch)], cwd=stage, check=True)
+        path = str(Path(patch).resolve())
+        subprocess.run([*git, 'apply', '--check', path], cwd=stage, env=env, check=True)
+        subprocess.run([*git, 'apply', path], cwd=stage, env=env, check=True)
 
 
 def run_host_tests(stage, output_dir, patches=PATCHES):
@@ -64,7 +70,8 @@ def run_host_tests(stage, output_dir, patches=PATCHES):
         source = stage / 'tests' / f'{name}.cpp'
         executable = stage / f'{name}-host-test'
         command = [*compiler, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
-                   '-Wno-unused-parameter', str(source), '-o', str(executable)]
+                   '-Wno-unused-parameter', '-Wno-unused-function', '-Wno-unused-variable',
+                   str(source), '-o', str(executable)]
         compiled = subprocess.run(command, env=host_env, text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (output_dir / f'{name}-host-compile.log').write_text(compiled.stdout)
